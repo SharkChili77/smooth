@@ -1,7 +1,7 @@
 //! Native focus controls. Digits and tick marks share a cylindrical projection.
 use crate::{
     focus::{minutes, Drum},
-    state::{Act, State},
+    state::{Act, Field, State},
     ui::*,
 };
 use smooth_compose::{painter::Shared, Align};
@@ -161,7 +161,11 @@ pub fn compact(ui: &mut Ui, mut r: Rect) {
 pub fn row(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let alarm = a.cut_left(34.0);
-    ui.icon_button(alarm, g::TIMER, tr("Set a timer"), Act::RegularTimer);
+    if st.drafts.get(&Field::Timer).is_some_and(|t| !t.composing() && smooth_core::quickadd::duration(&t.text).is_some()) {
+        ui.icon_button(alarm, g::PLAY, tr("Set a timer"), Act::Submit(Field::Timer));
+    } else {
+        ui.icon_button(alarm, g::TIMER, tr("Set a timer"), Act::RegularTimer);
+    }
     a.cut_left(7.0);
     for (i, n) in st.cfg.home.focus_presets.into_iter().enumerate() {
         let b = a.cut_left(55.0).inset(0.0, 1.0);
