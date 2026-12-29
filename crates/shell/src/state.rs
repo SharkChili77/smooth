@@ -126,6 +126,14 @@ pub enum Slide {
     Seek,
     Tint,
     IconSize,
+    FillMotion,
+    FillFade,
+    LightShadow,
+    Reflection,
+    Clarity,
+    SwitchFadeMs,
+    SwitchGrain,
+    Preset(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +184,14 @@ pub enum Act {
     Media(os::media::Cmd),
     Timer(i64),
     Focus,
+    Dial(crate::focus::Drum, bool),
+    Preset(usize),
+    StorePreset(usize),
+    RegularTimer,
+    Picker(bool),
+    StudyStart(bool),
+    StudyPause,
+    StudyStop,
     TimerPause,
     TimerStop,
     Tab(Tab),
@@ -339,6 +355,8 @@ pub enum Pill {
     Shot,
     Code,
     Timer,
+    Study,
+    StudyDone(bool),
     Media,
     /// When it starts, and its title.
     Next(i64, String),
@@ -413,6 +431,7 @@ pub struct State {
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
+    pub study: crate::focus::Study,
 
     // The interface itself.
     pub tab: Tab,
@@ -498,6 +517,7 @@ impl State {
             wallpapers: vec![],
             recent: vec![],
             timer: None,
+            study: Default::default(),
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
@@ -595,7 +615,9 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
-        if self.volume_until.is_some_and(|t| t > now) {
+        if let Some(done) = self.study.done {
+            Pill::StudyDone(done)
+        } else if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
@@ -604,6 +626,8 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
+        } else if self.study.timer.is_some() {
+            Pill::Study
         } else if self.timer.is_some() {
             Pill::Timer
         } else if self.track.as_ref().is_some_and(|t| t.playing) {

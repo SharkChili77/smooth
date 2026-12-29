@@ -171,6 +171,9 @@ pub struct Look {
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
+    pub dynamic_islands: bool,
+    pub reflection_percent: u8,
+    pub clarity_percent: u8,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
@@ -178,6 +181,11 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
+    pub capsule_peel: bool,
+    pub window_peel: bool,
+    pub switch_fade: bool,
+    pub switch_fade_ms: u16,
+    pub switch_grain_percent: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +201,14 @@ pub struct Bar {
     pub hide: Hide,
     /// Only while the bar never hides.
     pub reserve_space: bool,
+    pub compact_on_maximize: bool,
+    pub fill_on_maximize: bool,
+    pub fill_behind_dialogs: bool,
+    pub fill_menu: bool,
+    pub fill_motion_ms: u16,
+    pub fill_fade_ms: u16,
+    pub light_shadow_percent: u8,
+    pub white_islands: bool,
     /// App icon size in device-independent pixels.
     pub icon_size: f32,
     pub magnify: bool,
@@ -237,6 +253,9 @@ pub struct Home {
     pub notifications: bool,
     pub calendar: bool,
     pub focus_minutes: i64,
+    pub break_minutes: i64,
+    pub dial_sound: bool,
+    pub focus_presets: [i64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -326,12 +345,20 @@ impl Default for Look {
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
+            dynamic_islands: true,
+            reflection_percent: 60,
+            clarity_percent: 78,
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
+            capsule_peel: true,
+            window_peel: true,
+            switch_fade: true,
+            switch_fade_ms: 320,
+            switch_grain_percent: 35,
         }
     }
 }
@@ -346,6 +373,14 @@ impl Default for Bar {
             floating_panels: false,
             hide: Hide::Never,
             reserve_space: true,
+            compact_on_maximize: true,
+            fill_on_maximize: true,
+            fill_behind_dialogs: true,
+            fill_menu: true,
+            fill_motion_ms: 300,
+            fill_fade_ms: 380,
+            light_shadow_percent: 10,
+            white_islands: true,
             icon_size: 26.0,
             magnify: true,
             middle_click_closes: false,
@@ -361,7 +396,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25, break_minutes: 5, dial_sound: true, focus_presets: [5, 10] }
     }
 }
 impl Default for WeatherCfg {
@@ -456,11 +491,20 @@ impl Config {
             }
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        self.bar.fill_motion_ms = self.bar.fill_motion_ms.min(800);
+        self.bar.fill_fade_ms = self.bar.fill_fade_ms.min(800);
+        self.bar.light_shadow_percent = self.bar.light_shadow_percent.min(100);
+        self.look.reflection_percent = self.look.reflection_percent.min(100);
+        self.look.clarity_percent = self.look.clarity_percent.min(100);
+        self.look.switch_fade_ms = self.look.switch_fade_ms.min(800);
+        self.look.switch_grain_percent = self.look.switch_grain_percent.min(100);
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
+        self.home.focus_presets = self.home.focus_presets.map(|n| n.clamp(1, 240));
+        self.home.break_minutes = self.home.break_minutes.clamp(1, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
     pub fn load(path: &Path) -> Config {

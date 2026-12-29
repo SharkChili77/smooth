@@ -140,6 +140,16 @@ pub enum Speed {
     Snappy,
 }
 
+/// Staggered spring parameters for peeling a card out of a dock capsule.
+#[derive(Clone, Copy, Debug)]
+pub struct PeelSprings {
+    pub x: Option<Spring>,
+    pub y: Option<Spring>,
+    pub w: Option<Spring>,
+    pub h: Option<Spring>,
+    pub r: Option<Spring>,
+}
+
 /// Every duration and spring in the shell comes from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Motion {
@@ -174,6 +184,42 @@ impl Motion {
     /// The pill growing into a panel, an island opening.
     pub fn panel(&self) -> Option<Spring> {
         self.spring(15.0, 0.78)
+    }
+    /// Expanding from the pill into a lively, bouncy dynamic glass card.
+    pub fn pop(&self) -> Option<Spring> {
+        self.spring(17.5, 0.50)
+    }
+    /// Peeling a floating glass card out of a dock capsule with staggered axes.
+    pub fn peel(&self) -> PeelSprings {
+        PeelSprings {
+            x: self.spring(19.0, 0.80),
+            y: self.spring(16.5, 0.58),
+            w: self.spring(20.0, 0.64),
+            h: self.spring(15.5, 0.54),
+            r: self.spring(16.5, 0.68),
+        }
+    }
+    /// Shrinking a floating card or window cleanly back into its dock capsule.
+    pub fn retract_peel(&self) -> PeelSprings {
+        PeelSprings {
+            x: self.spring(22.0, 0.96),
+            y: self.spring(21.0, 0.94),
+            w: self.spring(23.0, 0.96),
+            h: self.spring(20.0, 0.92),
+            r: self.spring(21.0, 0.96),
+        }
+    }
+    /// Gentle duration for Alt+Tab window cross-fade transitions.
+    pub fn window_fade(&self) -> Duration {
+        if self.reduced {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(match self.speed {
+                Speed::Relaxed => 240,
+                Speed::Normal => 195,
+                Speed::Snappy => 165,
+            })
+        }
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {

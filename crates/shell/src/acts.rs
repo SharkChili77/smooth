@@ -1,7 +1,7 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{grows_from, panel_owner, Slot};
+use crate::overlay::{grows_from, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
@@ -56,13 +56,13 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let from = (at.from.w > 1.0 && at.from.h > 1.0).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
             Act::Close => self.close(true),
 
-            Act::App(id) => self.app(&id, at.monitor),
+            Act::App(id) => self.app(&id, at.monitor, at.from),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
@@ -125,8 +125,17 @@ impl App {
                 }
             }
             Act::Window(h) => {
-                self.close(false);
-                wins::activate(h);
+                if self.panel() == Some(&What::Switcher) {
+                    self.end_switch(false);
+                    self.complete_switch(Some(h));
+                } else {
+                    self.close(false);
+                    if wins::is_minimized(h) {
+                        self.restore_window(h, at.from, at.monitor);
+                    } else {
+                        wins::activate(h);
+                    }
+                }
             }
             Act::ShowDesktop => self.show_desktop(),
             Act::CloseWindow(h) => {
@@ -150,7 +159,22 @@ impl App {
                 let _ = self.to.media.send(c);
             }
             Act::Timer(s) => self.timer(s, false),
-            Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+            Act::Focus if self.st.study.timer.as_ref().is_some_and(|t| t.focus) => self.close(true),
+            Act::Focus | Act::StudyStart(true) => self.start_study(true),
+            Act::StudyStart(false) => self.start_study(false),
+            Act::StudyStop => self.stop_study(),
+            Act::StudyPause => self.pause_study(),
+            Act::Picker(open) => self.picker(open),
+            Act::Dial(drum, compact) => {
+                if compact { self.picker(true); }
+                self.edit_drum(drum);
+            }
+            Act::RegularTimer => self.set_field(Some(Field::Timer)),
+            Act::Preset(i) => self.begin_session(true, self.st.cfg.home.focus_presets[i]),
+            Act::StorePreset(i) => {
+                self.set(|c| c.home.focus_presets[i] = c.home.focus_minutes);
+                self.say(tr("Shortcut saved"), &format!("{} {}", self.st.cfg.home.focus_minutes, tr("min")));
+            }
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
                     match t.paused.take() {
@@ -430,7 +454,7 @@ impl App {
         self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
-    fn app(&mut self, id: &str, monitor: isize) {
+    fn app(&mut self, id: &str, monitor: isize, from: Rect) {
         let w = self.windows_of(id, monitor);
         let front = w.iter().position(|h| *h == self.st.active);
         let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
@@ -441,18 +465,27 @@ impl App {
             Some(i) if w.len() == 1 => {
                 self.close(false);
                 self.poke(id, Poke::Dip);
-                wins::minimize(w[i]);
+                self.minimize_window(w[i], from, monitor);
             }
             Some(_) => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                let next = *w.last().unwrap();
+                if wins::is_minimized(next) {
+                    self.restore_window(next, from, monitor);
+                } else {
+                    wins::activate(next);
+                }
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
+                if wins::is_minimized(first) {
+                    self.restore_window(first, from, monitor);
+                } else {
+                    wins::activate(first);
+                }
             }
         }
     }

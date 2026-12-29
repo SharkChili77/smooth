@@ -368,6 +368,11 @@ pub fn visible(h: isize, on: bool) {
     }
 }
 pub fn raise(h: isize) {
+    // Both the visual and hit-test windows must stay below the selection surface.
+    // Otherwise the live dock obscures the captured one and intercepts drag endpoints.
+    if smooth_platform::wins::selecting_capture() {
+        return;
+    }
     unsafe {
         let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }

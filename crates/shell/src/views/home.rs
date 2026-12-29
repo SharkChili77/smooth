@@ -38,14 +38,20 @@ fn agenda_height(st: &State) -> f32 {
     }
 }
 
+fn timer_height(st: &State) -> f32 {
+    if st.study.timer.is_some() && st.timer.is_none() && st.field != Some(Field::Timer) { 94.0 } else { 52.0 }
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+    if !st.cfg.bar.floating_panels && st.study.done.is_some() { return (332.0, 182.0); }
+    if st.study.picker { return (380.0, 292.0); }
     let h = &st.cfg.home;
     let mut y = PAD + 50.0 + 12.0;
     if h.media && st.track.is_some() {
         y += 116.0 + 10.0;
     }
     if h.timer {
-        y += 52.0 + 10.0;
+        y += timer_height(st) + 10.0;
     }
     if tab(st).is_some() {
         y += 36.0 + 10.0 + LIST + 10.0;
@@ -58,6 +64,8 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
+    if let Some(done) = st.study.done.filter(|_| !st.cfg.bar.floating_panels) { return super::study::prompt(ui, ui.p.area(), done); }
+    if st.study.picker { return super::study::picker(ui); }
     let h = &st.cfg.home;
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut head = a.cut_top(50.0);
@@ -83,7 +91,7 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(10.0);
     }
     if h.timer {
-        timer(ui, a.cut_top(52.0));
+        timer(ui, a.cut_top(timer_height(st)));
         a.cut_top(10.0);
     }
     if let Some(on) = tab(st) {
@@ -237,21 +245,24 @@ fn timer(ui: &mut Ui, r: Rect) {
         a.cut_right(4.0);
         let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
         ui.icon_button(a.cut_right(34.0), gl, l, Act::TimerPause);
-        ui.text(if t.focus { tr("Focus: alerts are quiet") } else { tr("Timer") }, a, 12.5, 400, c.dim);
+        if st.study.timer.is_none() {
+            super::study::compact(ui, a.cut_right(145.0));
+        }
+        ui.text(tr("Timer"), a, 12.5, 400, c.dim);
         return;
     }
-    let focus = a.cut_right(118.0);
-    let m = st.cfg.home.focus_minutes;
-    ui.button(focus, Some(g::FOCUS), &format!("{} {m}", tr("Focus")), Kind::Primary, Act::Focus);
-    a.cut_right(8.0);
-    for n in [15, 5] {
-        ui.button(a.cut_right(if n > 9 { 62.0 } else { 55.0 }), None, &format!("{n} {}", tr("min")), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} {}", tr("Timer"), tr("min"));
-        a.cut_right(6.0);
+    if st.field == Some(Field::Timer) {
+        ui.icon_button(a.cut_left(34.0),g::BACK,tr("Back"),Act::Picker(false));
+        ui.icon_button(a.cut_right(34.0),g::PLAY,tr("Start"),Act::Submit(Field::Timer));
+        ui.spot(a,tr("Set a timer"),10.0,Act::Field(Field::Timer)).role=Role::Field;
+        ui.edit(a,Field::Timer,tr("Timer: 1h 30…"),13.0);
+        return;
     }
-    ui.spot(a, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
-    ui.p.icon(g::TIMER, a.cut_left(20.0), 15.0, c.dim);
-    a.cut_left(6.0);
-    ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
+    if st.study.timer.is_some() {
+        super::study::details(ui, r);
+    } else {
+        super::study::row(ui,a);
+    }
 }
 
 fn rows(st: &State, t: Tab) -> usize {

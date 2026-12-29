@@ -6,7 +6,7 @@ use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
-use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
+use smooth_compose::{Bitmap, Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::Color;
 use smooth_core::config::Edge;
 use smooth_core::{rect, Rect};
@@ -787,6 +787,8 @@ pub struct Surface {
     old: Vec<(Page, Instant)>,
     /// Where it is or is heading, in units of the interface.
     pub rect: Rect,
+    /// Source capsule rect this floating card peeled out from, if any.
+    pub origin: Option<Rect>,
 }
 
 impl Surface {
@@ -798,13 +800,49 @@ impl Surface {
         }
         glass.style(style, &cx.st.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r, origin: None };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+    }
+    /// Peel this floating card out from `seed` capsule rect into its final rect `r`.
+    pub fn peel_in(&mut self, cx: &Cx, seed: Rect, r: Rect) -> Result<()> {
+        self.origin = Some(seed);
+        let from = Shape { rect: px(seed, cx.scale), radius: (seed.h / 2.0) * cx.scale };
+        let to = self.shape(cx, r);
+        self.glass.peel_in(from, to, cx.motion.peel(), cx.motion.content_in())?;
+        if !cx.motion.reduced {
+            let (ax, ay) = self.glass.anchor();
+            let into = cx.motion.content_in();
+            let delay = into.mul_f32(0.18);
+            let pop = cx.motion.pop();
+            for v in [&self.page.root, &self.page.above] {
+                fade(v, Some(0.0), 1.0, into, delay)?;
+                v.SetCenterPoint(Vector3 { X: self.page.size.w * ax, Y: self.page.size.h * ay, Z: 0.0 })?;
+                scale(v, Some(0.90), 1.0, pop, Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+    /// Shrink this floating card back into its `seed` capsule rect.
+    pub fn peel_out(&self, cx: &Cx, seed: Rect) -> Result<()> {
+        let to = Shape { rect: px(seed, cx.scale), radius: (seed.h / 2.0) * cx.scale };
+        let time = cx.motion.popover().mul_f32(1.2);
+        self.glass.peel_out(to, cx.motion.retract_peel(), time)?;
+        if !time.is_zero() {
+            let (ax, ay) = self.glass.anchor();
+            let out = cx.motion.content_out();
+            let retract = cx.motion.retreat();
+            for v in [&self.page.root, &self.page.above] {
+                fade(v, None, 0.0, out, Duration::ZERO)?;
+                v.SetCenterPoint(Vector3 { X: self.page.size.w * ax, Y: self.page.size.h * ay, Z: 0.0 })?;
+                scale(v, None, 0.88, retract, Duration::ZERO)?;
+            }
+        }
+        Ok(())
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
@@ -884,6 +922,178 @@ impl Surface {
         let a = self.glass.tick(now).ok().flatten();
         let b = self.page.tick(now);
         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
+    }
+}
+
+fn grain_pixels() -> &'static smooth_platform::image::Pixels {
+    static GRAIN: std::sync::OnceLock<smooth_platform::image::Pixels> = std::sync::OnceLock::new();
+    GRAIN.get_or_init(|| {
+        let (w, h) = (320u32, 180u32);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        let mut s = 0x9e37_79b9u32;
+        for _ in 0..(w * h) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let bright = (s & 1) == 0;
+            let a = 24 + ((s >> 8) & 0x3f) as u8;
+            let c = if bright { a } else { 0 };
+            bgra.extend_from_slice(&[c, c, c, a]);
+        }
+        smooth_platform::image::Pixels { w, h, bgra }
+    })
+}
+
+fn paint_window_preview(
+    cx: &Cx,
+    layer: &Layer,
+    snap: Option<&Rc<Bitmap>>,
+    icon: Option<&Rc<Bitmap>>,
+    title: &str,
+    fallback_rect: Rect,
+    grain_percent: u8,
+) -> Result<()> {
+    let (pw, ph) = if let Some(b) = snap {
+        (b.w as f32 / cx.scale, b.h as f32 / cx.scale)
+    } else {
+        (fallback_rect.w.max(240.0), fallback_rect.h.max(160.0))
+    };
+    let grain_bmp = (grain_percent > 0).then(|| {
+        let g = grain_pixels();
+        Bitmap::new(g.w, g.h, g.bgra.clone())
+    });
+    layer.paint(pw, ph, cx.scale, |p| {
+        let a = p.area();
+        if let Some(b) = snap {
+            p.image(b, a, 0.0, 1.0);
+        } else {
+            p.fill(a, 0.0, cx.st.pal.card);
+            let sz = (a.w.min(a.h) * 0.16).clamp(36.0, 72.0);
+            let box_r = a.center(sz, sz).offset(0.0, -14.0);
+            if let Some(ic) = icon {
+                p.image_fit(ic, box_r, 1.0);
+            } else {
+                crate::ui::letter(p, &cx.st.pal, title, box_r);
+            }
+            let style = Ui::style(14.0, 600, cx.st.pal.text, smooth_compose::Align::Center);
+            p.text(title, rect(24.0, box_r.bottom() + 10.0, (a.w - 48.0).max(40.0), 22.0), style);
+        }
+        if let Some(gb) = &grain_bmp {
+            let k = (grain_percent as f32 / 100.0).clamp(0.0, 1.0);
+            p.fill(a, 0.0, cx.st.pal.card.alpha(0.08 * k));
+            p.image(gb, a, 0.0, k * 0.52);
+            p.stroke(a, 10.0, 1.0, Color::WHITE.alpha(if cx.st.pal.dark { 0.14 } else { 0.22 }));
+        }
+    })?;
+    layer.stretch()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_window_glass(
+    cx: &Cx,
+    style: &GlassStyle,
+    overlay: (f32, f32),
+    snap: Option<&Rc<Bitmap>>,
+    icon: Option<&Rc<Bitmap>>,
+    title: &str,
+    from: Rect,
+    to: Rect,
+    incoming: bool,
+    retract_time: Duration,
+) -> Result<(Glass, Layer)> {
+    let glass = Glass::new(cx.gfx, overlay)?;
+    glass.style(style, &cx.st.pal)?;
+    glass.set_anchor(0.5, 0.5)?;
+    let layer = cx.gfx.layer()?;
+    let win_rect = if incoming { to } else { from };
+    paint_window_preview(cx, &layer, snap, icon, title, win_rect, 0)?;
+    glass.content.Children()?.InsertAtTop(&layer.visual)?;
+    glass.stretch_layer(&layer.visual.cast()?)?;
+    let win_radius = 12.0 * cx.scale;
+    let icon_shape = |r: Rect| Shape { rect: px(r, cx.scale), radius: (r.h / 2.0) * cx.scale };
+    let win_shape = |r: Rect| Shape { rect: px(r, cx.scale), radius: win_radius };
+    if incoming {
+        glass.peel_in(icon_shape(from), win_shape(to), cx.motion.peel(), cx.motion.content_in())?;
+    } else {
+        glass.move_to(win_shape(from), None)?;
+        glass.show()?;
+        glass.peel_out(icon_shape(to), cx.motion.retract_peel(), retract_time)?;
+    }
+    Ok((glass, layer))
+}
+
+/// A temporary GPU visual animating an app window peeling out of or shrinking back into its dock icon.
+pub struct WindowFlight {
+    pub glass: Glass,
+    _layer: Layer,
+    pub hwnd: isize,
+    pub fading: bool,
+}
+
+impl WindowFlight {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cx: &Cx,
+        style: &GlassStyle,
+        overlay: (f32, f32),
+        hwnd: isize,
+        snap: Option<&Rc<Bitmap>>,
+        icon: Option<&Rc<Bitmap>>,
+        title: &str,
+        from: Rect,
+        to: Rect,
+        restoring: bool,
+    ) -> Result<WindowFlight> {
+        let time = cx.motion.window_fade().max(Duration::from_millis(150));
+        let (glass, layer) = build_window_glass(cx, style, overlay, snap, icon, title, from, to, restoring, time)?;
+        Ok(WindowFlight { glass, _layer: layer, hwnd, fading: !restoring })
+    }
+    pub fn fade_out(&mut self, time: Duration) {
+        if !self.fading {
+            self.fading = true;
+            let _ = self.glass.fade_out(time);
+        }
+    }
+    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.glass.tick(now).ok().flatten()
+    }
+}
+
+/// A card-like GPU visual peeling an Alt+Tab target window up from the bottom bar and retracting the outgoing one back down.
+pub struct SwitchSlide {
+    pub glass: Glass,
+    _layer: Layer,
+    pub hwnd: isize,
+    pub fading: bool,
+}
+
+impl SwitchSlide {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cx: &Cx,
+        style: &GlassStyle,
+        overlay: (f32, f32),
+        hwnd: isize,
+        snap: Option<&Rc<Bitmap>>,
+        icon: Option<&Rc<Bitmap>>,
+        title: &str,
+        win_rect: Rect,
+        dock_rect: Rect,
+        incoming: bool,
+    ) -> Result<SwitchSlide> {
+        let (from, to) = if incoming { (dock_rect, win_rect) } else { (win_rect, dock_rect) };
+        let time = Duration::from_millis((cx.st.cfg.look.switch_fade_ms as u64).clamp(140, 360));
+        let (glass, layer) = build_window_glass(cx, style, overlay, snap, icon, title, from, to, incoming, time)?;
+        Ok(SwitchSlide { glass, _layer: layer, hwnd, fading: !incoming })
+    }
+    pub fn fade_out(&mut self, time: Duration) {
+        if !self.fading {
+            self.fading = true;
+            let _ = self.glass.fade_out(time);
+        }
+    }
+    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.glass.tick(now).ok().flatten()
     }
 }
 

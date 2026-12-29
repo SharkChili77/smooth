@@ -370,6 +370,17 @@ impl<'a> Painter<'a> {
             self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
+    /// Project a label onto a rotating drum without changing the typeface or width.
+    pub fn drum_text(&self, s: &str, box_: Rect, style: TextStyle, squash: f32) {
+        let m = Matrix3x2 {
+            M22: self.base.M22 * squash,
+            M32: self.base.M32 + box_.cy() * self.base.M22 * (1.0 - squash),
+            ..self.base
+        };
+        unsafe { self.dc.SetTransform(&m) };
+        self.text(s, box_, style);
+        unsafe { self.dc.SetTransform(&self.base) };
+    }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.gfx.shared.measure(s, size, weight, None).0
     }

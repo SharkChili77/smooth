@@ -23,7 +23,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
 use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -36,6 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
+    EdgeFill,
+    Dial,
     Minute,
     Second,
     Stats,
@@ -83,6 +85,8 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Activate a restoring window or restore DWM transitions after a flight.
+    WinAnim,
 }
 
 struct TrayMenu {
@@ -233,6 +237,25 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Cached snapshots of minimized windows so restoring them peels out smoothly.
+    window_snaps: HashMap<isize, Rc<Bitmap>>,
+    /// Last known visible bounds for open windows so external minimizes know where to shrink from.
+    window_rects: HashMap<isize, Rect>,
+    /// Windows minimized by Smooth directly, to avoid double-animating on `Change::Minimized`.
+    recent_minimized: Vec<(isize, Instant)>,
+    /// A window waiting for its peel-out flight to reach full size before activating.
+    pending_restore: Option<(isize, Instant)>,
+    /// A window waiting for its Alt+Tab left-slide entrance to finish before activating.
+    pending_switch: Option<(isize, Instant)>,
+    /// Outgoing active window snapshot captured when Alt+Tab starts.
+    switch_from: Option<(isize, Rect, Rc<Bitmap>)>,
+    /// Most-recently-active top-level windows so Alt+Tab order is immune to topmost Z-order quirks.
+    mru: Vec<isize>,
+    /// Windows whose DWM transitions were temporarily suppressed during peel animation.
+    restore_transitions: Vec<(isize, Instant)>,
+    /// Top-level windows currently kept with `DWMWA_TRANSITIONS_FORCEDISABLED` so Windows never
+    /// plays its own bottom-left minimize animation alongside Smooth's dock flight.
+    suppressed_transitions: HashSet<isize>,
     quit: bool,
 }
 
@@ -330,6 +353,15 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            window_snaps: HashMap::new(),
+            window_rects: HashMap::new(),
+            recent_minimized: vec![],
+            pending_restore: None,
+            pending_switch: None,
+            switch_from: None,
+            mru: Vec::new(),
+            restore_transitions: vec![],
+            suppressed_transitions: HashSet::new(),
             quit: false,
         };
         a.tidy();
@@ -354,6 +386,7 @@ impl App {
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
+        a.at(Tick::EdgeFill, now);
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -512,10 +545,14 @@ impl App {
         // The second hand: a running timer, or a song that is being looked at.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
-        let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
-        if let Some(left) = running {
-            let ms = left.subsec_millis() as u64 + 2;
-            self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
+        // Both timers share a wakeup. Do not poll near the start of a new second.
+        let running = self.st.timer.iter().chain(self.st.study.timer.iter())
+            .filter(|t| t.paused.is_none())
+            .map(|t| t.left())
+            .map(|d| if d.is_zero() { 1 } else if d.subsec_nanos() == 0 { 1000 } else { d.subsec_millis() as u64 + 1 })
+            .min();
+        if let Some(ms) = running {
+            self.after(Tick::Second, ms);
         } else if home && playing {
             self.after(Tick::Second, 1000);
         }
@@ -545,6 +582,24 @@ impl App {
 
     fn tick(&mut self, t: Tick) {
         match t {
+            Tick::EdgeFill => {
+                // Keep the current scale and colours, including on secondary screens.
+                // Never sample the dimmed selection surface as the window background.
+                if wins::selecting_capture() {
+                    self.after(Tick::EdgeFill, 120);
+                    return;
+                }
+                let solid = self.solid();
+                let use_wall = self.wallpaper_glass();
+                for screen in &mut self.screens {
+                    if screen.update_fill(&self.st, self.motion) {
+                        let wall = self.walls.get(&screen.m.id).filter(|_| use_wall);
+                        let _ = screen.restyle(&self.st, self.motion, solid, wall);
+                        self.dirty = topic::ALL;
+                    }
+                }
+                self.after(Tick::EdgeFill, if self.game || self.run.trial { 1000 } else { 120 });
+            }
             Tick::Minute => {
                 self.st.now = util::local_now();
                 self.dirty |= topic::CLOCK | topic::AGENDA;
@@ -552,7 +607,11 @@ impl App {
                 self.screen_time();
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
+            Tick::Dial => self.dial_frame(),
             Tick::Second => {
+                if self.st.study.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
+                    self.finish_study();
+                }
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
                 }
@@ -714,6 +773,7 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::WinAnim => self.win_anim_tick(),
         }
     }
 
@@ -726,6 +786,7 @@ impl App {
                     return;
                 }
                 self.active = on;
+                if !on { self.commit_drum(); }
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
@@ -899,17 +960,51 @@ impl App {
             self.after(Tick::Hop, time.as_millis() as u64 + 40);
         }
     }
+    /// Record `h` as the most recently used user window.
+    pub(crate) fn note_active(&mut self, h: isize) {
+        if h == 0 || self.screens.iter().any(|s| s.input == h) {
+            return;
+        }
+        self.mru.retain(|&x| x != h);
+        self.mru.insert(0, h);
+    }
+    /// Build Alt+Tab window list starting with `self.st.active`, followed by MRU history,
+    /// then any remaining open windows in Z-order (skipping topmost ordering distortions).
+    pub(crate) fn ordered_switch_list(&self) -> Vec<isize> {
+        let mut out = Vec::with_capacity(self.st.wins.len());
+        let has = |h: isize| self.st.wins.iter().any(|w| w.hwnd == h);
+        let push = |out: &mut Vec<isize>, h: isize| {
+            if h != 0 && !out.contains(&h) && has(h) {
+                out.push(h);
+            }
+        };
+        push(&mut out, self.st.active);
+        for &h in &self.mru {
+            push(&mut out, h);
+        }
+        for w in &self.st.wins {
+            push(&mut out, w.hwnd);
+        }
+        out
+    }
     /// Another window came to the front.
     fn activated(&mut self) {
         let h = wins::root_owner(wins::foreground());
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
             return;
         }
+        self.note_active(h);
+        if self.st.cfg.look.window_peel && !self.motion.reduced && !self.suppressed_transitions.contains(&h) && wins::set_transitions(h, false) {
+            self.suppressed_transitions.insert(h);
+        }
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
             self.st.attention.remove(&h);
             self.dirty |= topic::APPS;
+        }
+        if let Some(r) = wins::frame_rect(h) {
+            self.window_rects.insert(h, r);
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
     }
@@ -982,8 +1077,18 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::Minimized(h)) => {
+                self.after(Tick::Windows, 40);
+                self.on_window_minimized(h);
+            }
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
+                let fg = wins::root_owner(wins::foreground());
+                if fg != 0 && !self.screens.iter().any(|s| s.input == fg) {
+                    if let Some(r) = wins::frame_rect(fg) {
+                        self.window_rects.insert(fg, r);
+                    }
+                }
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
@@ -1198,6 +1303,22 @@ impl App {
             reduced: !sys.animations,
         };
         self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        self.sync_transitions();
+    }
+    fn sync_transitions(&mut self) {
+        self.suppressed_transitions.retain(|h| self.st.owner.contains_key(h));
+        let suppress = self.st.cfg.look.window_peel && !self.motion.reduced;
+        if suppress {
+            for w in &self.st.wins {
+                if !self.suppressed_transitions.contains(&w.hwnd) && wins::set_transitions(w.hwnd, false) {
+                    self.suppressed_transitions.insert(w.hwnd);
+                }
+            }
+        } else if !self.suppressed_transitions.is_empty() {
+            for h in self.suppressed_transitions.drain() {
+                wins::set_transitions(h, true);
+            }
+        }
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
@@ -1430,7 +1551,18 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        self.mru.retain(|h| owner.contains_key(h));
+        self.window_snaps.retain(|h, _| owner.contains_key(h));
+        self.window_rects.retain(|h, _| owner.contains_key(h));
+        for w in &list {
+            if !w.minimized {
+                if let Some(r) = wins::frame_rect(w.hwnd) {
+                    self.window_rects.insert(w.hwnd, r);
+                }
+            }
+        }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        self.sync_transitions();
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -1542,7 +1674,7 @@ impl App {
         let secs = Duration::from_secs(st.cfg.alerts.seconds as u64);
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
-        let shot = st.shot.is_some_and(|s| s.until > now);
+        let shot = st.shot.is_some_and(|s| s.until > now) || st.study.done.is_some();
         st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
@@ -1614,6 +1746,273 @@ impl App {
     }
     pub fn screen(&self, id: isize) -> Option<&Overlay> {
         self.screens.iter().find(|s| s.m.id == id)
+    }
+    fn window_visual_meta(&self, h: isize) -> (Option<String>, Option<Rc<Bitmap>>, String) {
+        let owner_id = self.st.owner.get(&h).cloned();
+        let icon = owner_id.as_deref().and_then(|id| self.st.icon(id));
+        let title = owner_id.as_deref().map(|id| self.st.app_name(id)).unwrap_or_else(|| wins::title(h));
+        (owner_id, icon, title)
+    }
+    pub fn minimize_window(&mut self, h: isize, from: Rect, monitor: isize) {
+        if self.st.cfg.look.window_peel && !self.motion.reduced {
+            if !self.suppressed_transitions.contains(&h) && wins::set_transitions(h, false) {
+                self.suppressed_transitions.insert(h);
+            }
+            if self.suppressed_transitions.contains(&h) {
+                if let Some(win_px) = wins::frame_rect(h) {
+                    let snap = smooth_platform::image::capture_region(
+                        win_px.x.round() as i32,
+                        win_px.y.round() as i32,
+                        win_px.w.round() as i32,
+                        win_px.h.round() as i32,
+                        1280,
+                    )
+                    .map(|px| {
+                        let bmp = Bitmap::new(px.w, px.h, px.bgra);
+                        self.window_snaps.insert(h, bmp.clone());
+                        bmp
+                    });
+                    let (_, icon, title) = self.window_visual_meta(h);
+                    self.recent_minimized.push((h, Instant::now() + Duration::from_millis(450)));
+                    if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                        screen.window_flight(&self.st, self.motion, h, snap.as_ref(), icon.as_ref(), &title, win_px, from, false);
+                    }
+                    wins::minimize(h);
+                    return;
+                }
+            }
+        }
+        wins::minimize(h);
+    }
+    fn on_window_minimized(&mut self, h: isize) {
+        let now = Instant::now();
+        self.recent_minimized.retain(|x| x.1 > now);
+        // Only run Smooth's dock flight when DWM's native bottom-left animation was already suppressed
+        // for `h` beforehand; otherwise skip to guarantee two minimize animations never run together.
+        if !self.st.cfg.look.window_peel
+            || self.motion.reduced
+            || !self.suppressed_transitions.contains(&h)
+            || self.recent_minimized.iter().any(|x| x.0 == h)
+        {
+            return;
+        }
+        let Some((owner_id, icon, title)) = ({
+            let (id, icon, title) = self.window_visual_meta(h);
+            id.map(|id| (id, icon, title))
+        }) else {
+            return;
+        };
+        let Some(win_px) = self.window_rects.get(&h).copied().or_else(|| wins::restore_rect(h).map(|x| x.0)) else {
+            return;
+        };
+        let mon_id = self.monitor_for(win_px);
+        let snap = self.window_snaps.get(&h).cloned();
+        let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == mon_id) else {
+            return;
+        };
+        let Some(dock_local) = screen.app_icon_rect(&owner_id) else {
+            return;
+        };
+        self.recent_minimized.push((h, now + Duration::from_millis(450)));
+        screen.window_flight(&self.st, self.motion, h, snap.as_ref(), icon.as_ref(), &title, win_px, dock_local, false);
+        self.poke(&owner_id, Poke::Dip);
+    }
+    pub fn restore_window(&mut self, h: isize, from: Rect, monitor: isize) {
+        if let Some((old_h, _)) = self.pending_restore.take() {
+            if old_h != h {
+                self.finish_restore(old_h);
+            }
+        }
+        if self.st.cfg.look.window_peel && !self.motion.reduced {
+            if let Some((win_px, _)) = wins::restore_rect(h) {
+                let snap = self.window_snaps.get(&h).cloned();
+                let (_, icon, title) = self.window_visual_meta(h);
+                if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    screen.window_flight(&self.st, self.motion, h, snap.as_ref(), icon.as_ref(), &title, win_px, from, true);
+                    let delay = if self.motion.panel().is_some() {
+                        (self.motion.popover().as_millis() as u64).clamp(90, 145)
+                    } else {
+                        0
+                    };
+                    if delay > 0 {
+                        self.pending_restore = Some((h, Instant::now() + Duration::from_millis(delay)));
+                        self.schedule_win_anim();
+                        return;
+                    }
+                }
+            }
+        }
+        wins::activate(h);
+    }
+    fn finish_restore(&mut self, h: isize) {
+        self.activate_quietly(h);
+        for s in &mut self.screens {
+            s.finish_flight(h, self.motion);
+        }
+    }
+    fn activate_quietly(&mut self, h: isize) {
+        let temporarily_suppressed = !self.suppressed_transitions.contains(&h) && wins::set_transitions(h, false);
+        wins::activate(h);
+        if temporarily_suppressed {
+            self.restore_transitions.push((h, Instant::now() + Duration::from_millis(260)));
+        }
+    }
+    pub fn prepare_switch(&mut self) {
+        self.switch_from = None;
+        if !self.st.cfg.look.switch_fade || self.st.cfg.look.switch_fade_ms == 0 || self.motion.reduced {
+            return;
+        }
+        let h = self.st.active;
+        if h == 0 {
+            return;
+        }
+        if let Some(px) = wins::frame_rect(h) {
+            if let Some(img) = smooth_platform::image::capture_region(
+                px.x.round() as i32,
+                px.y.round() as i32,
+                px.w.round() as i32,
+                px.h.round() as i32,
+                1280,
+            ) {
+                let bmp = Bitmap::new(img.w, img.h, img.bgra);
+                self.window_snaps.insert(h, bmp.clone());
+                self.switch_from = Some((h, px, bmp));
+            }
+        }
+    }
+    pub fn cancel_switch_anim(&mut self) {
+        self.switch_from = None;
+    }
+    pub fn complete_switch(&mut self, to: Option<isize>) {
+        let from = self.switch_from.take();
+        if let Some((old_h, _)) = self.pending_switch.take() {
+            if Some(old_h) != to {
+                self.finish_switch(old_h);
+            }
+        }
+        let Some(new_h) = to else {
+            return;
+        };
+        if !self.st.cfg.look.switch_fade
+            || self.st.cfg.look.switch_fade_ms == 0
+            || self.motion.reduced
+            || from.as_ref().is_some_and(|f| f.0 == new_h)
+        {
+            wins::activate(new_h);
+            return;
+        }
+        let new_px = if wins::is_minimized(new_h) {
+            wins::restore_rect(new_h).map(|x| x.0)
+        } else {
+            wins::frame_rect(new_h)
+        };
+        let mut scheduled = false;
+        // Outgoing window retracts back into the bottom bar first, then incoming peels out above it.
+        if let Some((old_h, old_px, old_bmp)) = from {
+            let (_, icon, title) = self.window_visual_meta(old_h);
+            let mon_id = self.monitor_for(old_px);
+            if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == mon_id) {
+                screen.switch_slide(&self.st, self.motion, old_h, Some(&old_bmp), icon.as_ref(), &title, old_px, false);
+                scheduled = true;
+            }
+        }
+        if let Some(px_rect) = new_px {
+            let snap = if !wins::is_minimized(new_h) {
+                smooth_platform::image::capture_window(
+                    new_h,
+                    px_rect.x.round() as i32,
+                    px_rect.y.round() as i32,
+                    px_rect.w.round() as i32,
+                    px_rect.h.round() as i32,
+                    1280,
+                )
+                .map(|img| {
+                    let bmp = Bitmap::new(img.w, img.h, img.bgra);
+                    self.window_snaps.insert(new_h, bmp.clone());
+                    bmp
+                })
+                .or_else(|| self.window_snaps.get(&new_h).cloned())
+            } else {
+                self.window_snaps.get(&new_h).cloned()
+            };
+            let (_, icon, title) = self.window_visual_meta(new_h);
+            let mon_id = self.monitor_for(px_rect);
+            if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == mon_id) {
+                screen.switch_slide(&self.st, self.motion, new_h, snap.as_ref(), icon.as_ref(), &title, px_rect, true);
+                let delay = (self.st.cfg.look.switch_fade_ms as u64).saturating_mul(45).div_ceil(100).clamp(95, 190);
+                self.pending_switch = Some((new_h, Instant::now() + Duration::from_millis(delay)));
+                scheduled = true;
+            }
+        }
+        if !scheduled || self.pending_switch.is_none() {
+            wins::activate(new_h);
+        }
+        self.schedule_win_anim();
+    }
+    pub(crate) fn flush_pending_switch(&mut self) -> Option<isize> {
+        let h = self.pending_switch.take().map(|(h, _)| h)?;
+        self.finish_switch(h);
+        Some(h)
+    }
+    fn finish_switch(&mut self, h: isize) {
+        self.activate_quietly(h);
+        self.note_active(h);
+        if self.st.cfg.look.window_peel && !self.motion.reduced && !self.suppressed_transitions.contains(&h) && wins::set_transitions(h, false) {
+            self.suppressed_transitions.insert(h);
+        }
+        if self.st.wins.iter().any(|w| w.hwnd == h) {
+            self.st.active = h;
+        }
+        for s in &mut self.screens {
+            s.finish_switch_slide(h, self.motion);
+        }
+    }
+    fn monitor_for(&self, r: Rect) -> isize {
+        let (cx, cy) = (r.cx() as i32, r.cy() as i32);
+        self.screens
+            .iter()
+            .find(|s| cx >= s.m.x && cx < s.m.x + s.m.w && cy >= s.m.y && cy < s.m.y + s.m.h)
+            .map_or_else(|| self.here(), |s| s.m.id)
+    }
+    fn win_anim_tick(&mut self) {
+        let now = Instant::now();
+        if let Some((h, at)) = self.pending_restore {
+            if now >= at {
+                self.pending_restore = None;
+                self.finish_restore(h);
+            }
+        }
+        if let Some((h, at)) = self.pending_switch {
+            if now >= at {
+                self.pending_switch = None;
+                self.finish_switch(h);
+            }
+        }
+        self.restore_transitions.retain(|(h, until)| {
+            if now >= *until {
+                if !self.suppressed_transitions.contains(h) {
+                    wins::set_transitions(*h, true);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.schedule_win_anim();
+    }
+    fn schedule_win_anim(&mut self) {
+        let now = Instant::now();
+        let next = self
+            .pending_restore
+            .map(|x| x.1)
+            .into_iter()
+            .chain(self.pending_switch.map(|x| x.1))
+            .chain(self.restore_transitions.iter().map(|x| x.1))
+            .min();
+        if let Some(at) = next {
+            let ms = at.saturating_duration_since(now).as_millis() as u64;
+            self.after(Tick::WinAnim, ms.max(1));
+        }
     }
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
@@ -1751,7 +2150,9 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
-        if p.what == What::Switcher {
+        self.commit_drum();
+        self.st.study.picker = false;
+        if p.what == What::Switcher && !self.st.switch.is_empty() {
             self.clear_switch();
         }
         self.commit_field();
@@ -1836,7 +2237,7 @@ impl App {
         self.dirty |= topic::NOTES;
     }
     pub fn quiet(&self) -> bool {
-        self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
+        self.st.cfg.alerts.do_not_disturb || self.st.study.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none()) || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
     }
     /// Let the pill say something.
     pub fn toast(&mut self, n: notify::Note) {
@@ -2021,6 +2422,7 @@ impl App {
                 self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus });
             }
         }
+        self.restore_study();
         let was = self.memory.clone();
         let own = Version::own();
         let news = self.memory.begin(own);
@@ -2234,6 +2636,14 @@ impl App {
     /// Whose keyboard it was before a panel took it, or 0.
     pub fn before(&self) -> isize {
         self.before
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        for h in self.suppressed_transitions.drain() {
+            wins::set_transitions(h, true);
+        }
     }
 }
 

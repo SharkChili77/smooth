@@ -1,8 +1,10 @@
 //! Pictures in and out of memory: icons, files, bitmaps.
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::Xps::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -148,6 +150,221 @@ pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
     }
 }
 
+unsafe fn scale_dc_to_pixels(screen: HDC, src_dc: HDC, sx: i32, sy: i32, sw: i32, sh: i32, dw: i32, dh: i32) -> Option<Pixels> {
+    let dc = CreateCompatibleDC(Some(screen));
+    let bitmap = CreateCompatibleBitmap(screen, dw, dh);
+    let out = if dc.is_invalid() || bitmap.is_invalid() {
+        None
+    } else {
+        let old = SelectObject(dc, bitmap.into());
+        let _ = SetStretchBltMode(dc, HALFTONE);
+        let _ = SetBrushOrgEx(dc, 0, 0, None);
+        let ok = StretchBlt(dc, 0, 0, dw, dh, Some(src_dc), sx, sy, sw, sh, SRCCOPY).as_bool();
+        let _ = SelectObject(dc, old);
+        if ok { from_hbitmap(bitmap) } else { None }
+    };
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    out
+}
+
+/// Capture a desktop screen rectangle scaled so its longest side is at most `max_side`.
+pub fn capture_region(x: i32, y: i32, w: i32, h: i32, max_side: i32) -> Option<Pixels> {
+    if w <= 0 || h <= 0 || max_side <= 0 {
+        return None;
+    }
+    let scale = (max_side as f32 / w.max(h) as f32).min(1.0);
+    let (dw, dh) = (((w as f32 * scale).round() as i32).max(1), ((h as f32 * scale).round() as i32).max(1));
+    let mut pixels = unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let out = scale_dc_to_pixels(screen, screen, x, y, w, h, dw, dh);
+        ReleaseDC(None, screen);
+        out?
+    };
+    for p in pixels.bgra.as_chunks_mut::<4>().0 {
+        p[3] = 255;
+    }
+    Some(pixels)
+}
+
+/// Capture a specific non-minimized window directly (even if partially covered) via `PrintWindow`,
+/// cropped to `(fx, fy, fw, fh)` and scaled so its longest side is at most `max_side`.
+pub fn capture_window(hwnd: isize, fx: i32, fy: i32, fw: i32, fh: i32, max_side: i32) -> Option<Pixels> {
+    if hwnd == 0 || fw <= 0 || fh <= 0 || max_side <= 0 {
+        return None;
+    }
+    let w = crate::util::hwnd(hwnd);
+    unsafe {
+        if !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() {
+            return None;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(w, &mut wr).is_err() {
+            return None;
+        }
+        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+        if ww <= 0 || wh <= 0 {
+            return None;
+        }
+        let sx = (fx - wr.left).clamp(0, ww - 1);
+        let sy = (fy - wr.top).clamp(0, wh - 1);
+        let sw = fw.min(ww - sx).max(1);
+        let sh = fh.min(wh - sy).max(1);
+        let scale = (max_side as f32 / sw.max(sh) as f32).min(1.0);
+        let (dw, dh) = (((sw as f32 * scale).round() as i32).max(1), ((sh as f32 * scale).round() as i32).max(1));
+
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let src_dc = CreateCompatibleDC(Some(screen));
+        let full_bmp = CreateCompatibleBitmap(screen, ww, wh);
+        let out = if src_dc.is_invalid() || full_bmp.is_invalid() {
+            None
+        } else {
+            let old = SelectObject(src_dc, full_bmp.into());
+            let ok = PrintWindow(w, src_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+            let res = if ok { scale_dc_to_pixels(screen, src_dc, sx, sy, sw, sh, dw, dh) } else { None };
+            let _ = SelectObject(src_dc, old);
+            res
+        };
+        let _ = DeleteObject(full_bmp.into());
+        let _ = DeleteDC(src_dc);
+        ReleaseDC(None, screen);
+
+        let mut pixels = out?;
+        // Reject blank hardware surfaces that PrintWindow failed to capture.
+        if !pixels.bgra.as_chunks::<4>().0.iter().step_by(19).any(|p| p[0] > 2 || p[1] > 2 || p[2] > 2) {
+            return None;
+        }
+        for p in pixels.bgra.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        Some(pixels)
+    }
+}
+
+fn luma_rgb(r: u8, g: u8, b: u8) -> f32 {
+    0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
+}
+
+/// Count contiguous bright seam rows (up to 4) at the bottom of `pixels` ending at `end_row`
+/// (exclusive) when `base_luma` is darker, catching non-client white hairline gaps.
+fn bright_seam_rows(pixels: &Pixels, end_row: usize, base_luma: f32) -> i32 {
+    if base_luma >= 200.0 || pixels.w == 0 || end_row == 0 {
+        return 0;
+    }
+    let w = pixels.w as usize;
+    let end = end_row.min(pixels.h as usize);
+    let mut seam = 0_i32;
+    for row in (0..end).rev().take(4) {
+        let mut lumas = [0.0_f32; 5];
+        for (i, slot) in lumas.iter_mut().enumerate() {
+            let col = ((i * 2 + 1) * w / 10).min(w - 1);
+            let p = &pixels.bgra[(row * w + col) * 4..];
+            *slot = luma_rgb(p[2], p[1], p[0]);
+        }
+        lumas.sort_by(|a, b| a.total_cmp(b));
+        let med = lumas[2];
+        if med >= 200.0 && med - base_luma >= 45.0 {
+            seam += 1;
+        } else {
+            break;
+        }
+    }
+    seam
+}
+
+/// Read the bottom edge gradient of `source` along with any 1–6px white non-client seam above `work_bottom`.
+pub fn edge_colors(source: isize, x: i32, work_bottom: i32, width: i32, previous: Option<([[u8; 3]; 5], i32)>) -> Option<([[u8; 3]; 5], i32)> {
+    if width <= 0 {
+        return previous;
+    }
+    let (frame_bottom, client_bottom) = unsafe {
+        let w = crate::util::hwnd(source);
+        let mut frame = RECT::default();
+        let fb = DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut _ as _, size_of::<RECT>() as u32)
+            .is_ok()
+            .then_some(frame.bottom)
+            .unwrap_or(work_bottom);
+        let mut cr = RECT::default();
+        let mut pt = POINT::default();
+        let cb = if GetClientRect(w, &mut cr).is_ok() && ClientToScreen(w, &mut pt).as_bool() {
+            pt.y + cr.bottom
+        } else {
+            fb
+        };
+        (fb, cb)
+    };
+    let sample_y = frame_bottom.min(work_bottom) - 5;
+    let strip_h = (work_bottom - sample_y).clamp(1, 14);
+    let strip = unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, strip_h);
+        let pixels = if dc.is_invalid() || bitmap.is_invalid() {
+            None
+        } else {
+            let old = SelectObject(dc, bitmap.into());
+            let copied = BitBlt(dc, 0, 0, width, strip_h, Some(screen), x, sample_y, SRCCOPY).is_ok();
+            let _ = SelectObject(dc, old);
+            if copied { from_hbitmap(bitmap) } else { None }
+        };
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        pixels?
+    };
+    // Ignore sections under floating windows, including menus and screen-edge popups.
+    let stride = strip.w as usize;
+    let pixels = &strip.bgra.as_chunks::<4>().0[..stride];
+    let mut samples = [None; 5];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let mut visible = Vec::new();
+        for j in 0..9 {
+            let index = (i * 18 + j * 2 + 1) * pixels.len() / 90;
+            let point = POINT { x: x + index as i32, y: sample_y };
+            let owner = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+            if owner == crate::util::hwnd(source) {
+                visible.push(pixels[index]);
+            }
+        }
+        if !visible.is_empty() {
+            let mid = visible.len() / 2;
+            *sample = Some([2, 1, 0].map(|channel| {
+                visible.select_nth_unstable_by_key(mid, |p| p[channel]).1[channel]
+            }));
+        }
+    }
+    if samples.iter().all(Option::is_none) {
+        return previous;
+    }
+    let mut colors = [[0; 3]; 5];
+    let prev_colors = previous.map(|p| p.0);
+    for (i, color) in colors.iter_mut().enumerate() {
+        *color = samples[i].or_else(|| prev_colors.map(|p| p[i])).or_else(|| {
+            (0..5).filter(|&j| samples[j].is_some()).min_by_key(|j| i.abs_diff(*j)).and_then(|j| samples[j])
+        })?;
+    }
+    let base_luma = colors.iter().map(|&[r, g, b]| luma_rgb(r, g, b)).sum::<f32>() / 5.0;
+    let frame_gap = (work_bottom - frame_bottom).clamp(0, 6);
+    let seam = if base_luma >= 200.0 {
+        frame_gap
+    } else {
+        let client_gap = (work_bottom - client_bottom).clamp(0, 4);
+        let end_row = (frame_bottom.min(work_bottom) - sample_y).clamp(0, strip.h as i32) as usize;
+        let bright = bright_seam_rows(&strip, end_row, base_luma);
+        (frame_gap + bright).max(client_gap).max(previous.map_or(0, |(_, s)| s)).clamp(0, 6)
+    };
+    Some((colors, seam))
+}
+
 /// Pixels of a GDI bitmap. Frees nothing.
 pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
     unsafe {
@@ -251,5 +468,20 @@ mod tests {
         p.blur(6);
         assert!(p.bgra.iter().all(|v| *v == 100));
         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
+    }
+    #[test]
+    fn detects_bright_bottom_seam_only_above_darker_content() {
+        let (w, h) = (20u32, 6u32);
+        let mut dark = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let v = if y >= 4 { 243u8 } else { 18u8 };
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                dark[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let p = Pixels { w, h, bgra: dark };
+        assert_eq!(bright_seam_rows(&p, h as usize, 18.0), 2);
+        assert_eq!(bright_seam_rows(&p, h as usize, 240.0), 0);
     }
 }

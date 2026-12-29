@@ -345,7 +345,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
-                let on = On {
+                let mut on = On {
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),
                     alt_tab: ALT_TAB.load(Relaxed),
@@ -365,6 +365,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) }, k.time);
                     if on.switching && !m.alt && !held(VK_MENU) {
                         // Alt was released where we could not see it.
+                        on.switching = false;
                         SWITCHING.store(false, Relaxed);
                         if let Some(p) = post.as_ref() {
                             p(Key::SwitchDone);
@@ -375,9 +376,12 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
                     if let (Some(key), Some(p)) = (v.key, post.as_ref()) {
-                        // Before the shell gets to it, so the next key already goes to the switcher.
-                        if matches!(key, Key::Switch(_)) {
-                            SWITCHING.store(true, Relaxed);
+                        // Before the shell gets to it, so the next key already goes to the switcher,
+                        // and release clears it synchronously so rapid Alt+Tab cycles never collide.
+                        match key {
+                            Key::Switch(_) => SWITCHING.store(true, Relaxed),
+                            Key::SwitchDone => SWITCHING.store(false, Relaxed),
+                            _ => {}
                         }
                         p(key);
                     }
@@ -736,5 +740,20 @@ mod tests {
         let off = On { win: false, alt_tab: false, volume: false, clips: false, notes: false, ..ALL };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn rapid_alt_tab_cycles_switch_cleanly() {
+        let mut m = Machine::default();
+        let mut on = ALL;
+        for _ in 0..4 {
+            assert_eq!(m.step(ALT, true, &on, 0, false), Verdict::default());
+            let v = m.step(TAB, true, &on, 10, false);
+            assert_eq!(v, Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
+            on.switching = true;
+            assert_eq!(m.step(TAB, false, &on, 20, false), Verdict { swallow: true, mask: false, key: None });
+            let rel = m.step(ALT, false, &on, 30, false);
+            assert_eq!(rel, Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone) });
+            on.switching = false;
+        }
     }
 }

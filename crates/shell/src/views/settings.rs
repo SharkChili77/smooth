@@ -88,6 +88,14 @@ struct List<'u, 'a, 'p> {
 type Pick<'x> = (&'x str, bool, Change);
 
 impl List<'_, '_, '_> {
+    fn range(&mut self, title: &str, value: u16, max: u16, unit: &str, action: Slide) {
+        if let Some(q) = self.row(title, "", 210.0) {
+            let slider = rect(q.right() - 202.0, q.cy() - 14.0, 132.0, 28.0);
+            self.ui.slider(slider, value as f32 / max as f32, None, title, action);
+            self.ui.right(&format!("{value}{unit}"), rect(q.right() - 64.0, q.y, 64.0, q.h), 12.5, 400, self.ui.c.text);
+        }
+    }
+
     fn section(&mut self, s: &str) {
         self.a.cut_top(8.0);
         let r = self.a.cut_top(28.0);
@@ -226,6 +234,11 @@ fn rows(l: &mut List, p: Page) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                 l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
             }
+            l.toggle(tr("Dynamic glass islands"), tr("Soft reflections follow the pointer on translucent islands"), cfg.look.dynamic_islands, |c| c.look.dynamic_islands ^= true);
+            if cfg.look.dynamic_islands {
+                l.range(tr("Island clarity"), cfg.look.clarity_percent.into(), 100, "%", Slide::Clarity);
+                l.range(tr("Reflection strength"), cfg.look.reflection_percent.into(), 100, "%", Slide::Reflection);
+            }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Motion"));
@@ -233,6 +246,28 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
             l.toggle(tr("Scroll long titles"), "", cfg.look.marquee, |c| c.look.marquee ^= true);
             l.toggle(tr("Colour from the album cover"), "", cfg.look.album_colour, |c| c.look.album_colour ^= true);
+            l.toggle(
+                tr("Capsule peel animation"),
+                tr("Cards peel out from their dock capsule and shrink back when closed"),
+                cfg.look.capsule_peel,
+                |c| c.look.capsule_peel ^= true,
+            );
+            l.toggle(
+                tr("Window dock animation"),
+                tr("App windows shrink into and emerge from their dock icon"),
+                cfg.look.window_peel,
+                |c| c.look.window_peel ^= true,
+            );
+            l.toggle(
+                tr("App switch fade"),
+                tr("Smoothly fade out the previous app when switching with Alt+Tab"),
+                cfg.look.switch_fade,
+                |c| c.look.switch_fade ^= true,
+            );
+            if cfg.look.switch_fade {
+                l.range(tr("Switch fade duration"), cfg.look.switch_fade_ms, 800, " ms", Slide::SwitchFadeMs);
+                l.range(tr("Switch fade grain"), cfg.look.switch_grain_percent.into(), 100, "%", Slide::SwitchGrain);
+            }
             if !st.look.animations {
                 l.note(tr("Animation effects are switched off in Windows, so everything appears at once here too."));
             }
@@ -258,6 +293,22 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
+            }
+            l.section(tr("Maximised windows"));
+            if cfg.bar.edge != Edge::Bottom || cfg.bar.hide != Hide::Never || !cfg.bar.reserve_space || !cfg.general.replace_taskbar {
+                l.note(tr("Use the bottom bar with space reserved, hiding off and taskbar replacement enabled."));
+            }
+            let bar = &cfg.bar;
+            l.toggle(tr("Use small islands"), tr("Restore the general size when the last maximised window closes"), bar.compact_on_maximize, |c| c.bar.compact_on_maximize ^= true);
+            l.toggle(tr("Stay expanded behind smaller windows"), "", bar.fill_behind_dialogs, |c| c.bar.fill_behind_dialogs ^= true);
+            l.toggle(tr("Fill the bottom edge"), tr("Match the colours of the topmost maximised window"), bar.fill_on_maximize, |c| c.bar.fill_on_maximize ^= true);
+            if bar.fill_on_maximize {
+                l.toggle(tr("Right-click the fill for the bar menu"), "", bar.fill_menu, |c| c.bar.fill_menu ^= true);
+                l.toggle(tr("White islands on light backgrounds"), "", bar.white_islands, |c| c.bar.white_islands ^= true);
+                l.range(tr("Shadow on light backgrounds"), bar.light_shadow_percent.into(), 100, "%", Slide::LightShadow);
+                l.range(tr("Expand and collapse"), bar.fill_motion_ms, 800, " ms", Slide::FillMotion);
+                l.range(tr("Colour transition"), bar.fill_fade_ms, 800, " ms", Slide::FillFade);
+                l.note(tr("Set a duration to zero to turn off that animation."));
             }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
@@ -295,6 +346,12 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Notifications"), "", cfg.home.notifications, |c| c.home.notifications ^= true);
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
             l.section(tr("Focus"));
+            for (index, title) in [tr("First focus shortcut"), tr("Second focus shortcut")].into_iter().enumerate() {
+                l.range(title, cfg.home.focus_presets[index] as u16, 240, tr("min"), Slide::Preset(index));
+            }
+            l.note(tr("Right-click a shortcut to save the current duration."));
+            l.toggle(tr("Wheel clicks"), "", cfg.home.dial_sound, |c| c.home.dial_sound ^= true);
+            l.pick(tr("Break (min)"), "", picks!(cfg.home.break_minutes, home.break_minutes; "3" => 3, "5" => 5, "10" => 10, "15" => 15, "20" => 20));
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {

@@ -35,6 +35,7 @@ pub enum Grab {
     },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
+    Dial(crate::focus::Drum, i64, bool),
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
@@ -163,6 +164,7 @@ impl App {
                     _ => {}
                 }
             }
+            Grab::Dial(work, ..) => self.drag_dial(*work, y),
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
@@ -226,6 +228,18 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
+        if self.st.cfg.look.dynamic_islands && !self.motion.reduced {
+            for (id, surface) in &self.screens[n].bar {
+                let point = match (hit, at) {
+                    (Some((_, Slot::Bar(i), _)), Some((x, y))) if i == *id && matches!(surface.what, What::Island(_)) => {
+                        let r = surface.rect;
+                        Some(((x - r.x) / r.w.max(1.0), (y - r.y) / r.h.max(1.0), r.w / r.h.max(1.0)))
+                    }
+                    _ => None,
+                };
+                let _ = surface.glass.reflect(point);
+            }
+        }
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -337,6 +351,7 @@ impl App {
     }
 
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
+        self.commit_drum();
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
@@ -353,7 +368,13 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        let Some((slot, place)) = hit else { return };
+        // Keep real controls and their own menus ahead of the background.
+        let Some((slot, place)) = hit else {
+            if button == Button::Right && self.st.cfg.bar.fill_menu && self.screens[n].on_fill(sx, sy) {
+                self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
+            }
+            return;
+        };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
@@ -376,8 +397,18 @@ impl App {
         if slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) && wins::foreground() != h {
             self.keep_open(h);
         }
+        if matches!(spot.act, Act::Dial(..)) && button == Button::Left && (self.soft || wins::foreground()!=h) {
+            self.keep_open(h);
+        }
         win::capture(Some(h));
         self.grab = match (&spot.act, button) {
+            (Act::Dial(drum, compact), Button::Left) => {
+                let pitch = if r.h < 60.0 { 17.0 } else { 29.0 };
+                let row = ((y - r.cy()) / pitch).round().clamp(-2.0, 2.0) as i64;
+                let start = crate::focus::minutes(&self.st, drum.work()) as f32;
+                self.st.study.drag = Some(crate::focus::Drag { y, start, pitch, last: y, when: Instant::now(), speed: 0.0, moved: false });
+                Grab::Dial(*drum, row, *compact)
+            }
             (Act::Slide(s), Button::Left) => {
                 let thick = spot.r.h > 26.0;
                 self.slide(s, r, thick, x);
@@ -473,6 +504,7 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
+            Grab::Dial(drum, row, small) => self.release_dial(drum, row, small),
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Island(..) => {
@@ -511,6 +543,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::Dial(..) => { self.st.study.drag = None; self.settle_dial(); }
             Grab::Text(..) => {}
         }
     }
@@ -551,6 +584,14 @@ impl App {
             }
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            Slide::FillMotion => self.set(|c| c.bar.fill_motion_ms = (80.0 * v).round() as u16 * 10),
+            Slide::FillFade => self.set(|c| c.bar.fill_fade_ms = (80.0 * v).round() as u16 * 10),
+            Slide::LightShadow => self.set(|c| c.bar.light_shadow_percent = (100.0 * v).round() as u8),
+            Slide::Reflection => self.set(|c| c.look.reflection_percent = (100.0 * v).round() as u8),
+            Slide::Preset(i) => self.set(|c| c.home.focus_presets[*i] = (240.0 * v).round().max(1.0) as i64),
+            Slide::Clarity => self.set(|c| c.look.clarity_percent = (100.0 * v).round() as u8),
+            Slide::SwitchFadeMs => self.set(|c| c.look.switch_fade_ms = (80.0 * v).round() as u16 * 10),
+            Slide::SwitchGrain => self.set(|c| c.look.switch_grain_percent = (100.0 * v).round() as u8),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -606,7 +647,17 @@ impl App {
     fn wheel(&mut self, h: isize, delta: i32, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
-        let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if let Some((spot, _)) = place.and_then(|p| self.screens[n].spot(slot, p)) {
+            let work = match spot.act {
+                Act::Dial(d, _) => Some(d),
+                _ => None,
+            };
+            if let Some(work) = work {
+                if self.st.study.drag.is_none() { self.turn(work, delta); }
+                return;
+            }
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
@@ -725,6 +776,12 @@ impl App {
         if self.shown.menu.is_some() {
             return;
         }
+        if self.st.study.entry.is_some() {
+            if let win::Ime::Commit(s) = ime {
+                for ch in s.chars() { self.drum_digit(ch); }
+            }
+            return;
+        }
         if self.st.field.is_none() {
             self.set_field(self.home_field());
         }
@@ -752,9 +809,24 @@ impl App {
             }
         }
     }
+    fn drum_digit(&mut self, ch: char) {
+        let Some(e) = &mut self.st.study.entry else {return};
+        let ch = match ch {
+            '0'..='9' => ch,
+            '０'..='９' => (b'0' + (ch as u32 - '０' as u32) as u8) as char,
+            _ => return,
+        };
+        if e.selected || e.digits.len() == 2 { e.digits.clear(); }
+        e.selected = false;
+        e.digits.push(ch);
+        self.dirty |= topic::TIMER;
+    }
     pub fn typed(&mut self, c: char) {
         if self.key_used || c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
             return;
+        }
+        if self.st.study.entry.is_some() && self.shown.menu.is_none() {
+            return self.drum_digit(c);
         }
         if self.shown.menu.is_some() {
             return;
@@ -792,6 +864,42 @@ impl App {
             return;
         }
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
+        if let Some(e) = self.st.study.entry.as_mut().filter(|_| self.shown.menu.is_none()) {
+            use crate::focus::Drum::*;
+            let drum = e.drum;
+            match k {
+                VK_BACK | VK_DELETE => {
+                    if e.selected || k==VK_DELETE {e.digits.clear();} else {e.digits.pop();}
+                    e.selected=false;
+                }
+                VK_A if ctrl => e.selected = true,
+                VK_V if ctrl => {
+                    if let Some(clipboard::Clip::Text(s))=clipboard::read(self.link_host()) {
+                        if s.trim().chars().count()<=2 { for ch in s.trim().chars(){self.drum_digit(ch);} }
+                    }
+                }
+                VK_ESCAPE => self.st.study.entry = None,
+                VK_RETURN => self.commit_drum(),
+                VK_UP | VK_DOWN => {
+                    self.commit_drum();
+                    self.step_dial(drum, if k==VK_UP {1}else{-1});
+                    self.edit_drum(drum);
+                }
+                VK_TAB | VK_LEFT | VK_RIGHT if self.st.study.picker => {
+                    let prev=k==VK_LEFT || (k==VK_TAB && shift);
+                    let next=match (drum,prev) {
+                        (Hour,false)|(Rest,true)=>Minute,
+                        (Minute,false)|(Hour,true)=>Rest,
+                        _=>Hour,
+                    };
+                    self.edit_drum(next);
+                }
+                _=>return,
+            }
+            self.key_used=true;
+            self.dirty|=topic::TIMER;
+            return;
+        }
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
         }
@@ -854,6 +962,16 @@ impl App {
             }
             if !matches!(k, VK_UP | VK_DOWN) {
                 return;
+            }
+        }
+        if matches!(k, VK_UP | VK_DOWN) {
+            if let Some((w, slot, p)) = self.focus {
+                if let Some(work) = self.index(w).and_then(|n| self.screens[n].spot(slot,p)).and_then(|(s,_)| match s.act {
+                    Act::Dial(d, _) => Some(d), _ => None,
+                }) {
+                    self.step_dial(work, if k == VK_UP { 1 } else { -1 });
+                    return;
+                }
             }
         }
         match k {
@@ -1077,8 +1195,16 @@ impl App {
             }
             Key::Switch(back) => {
                 if self.st.switch.is_empty() {
+                    let resumed = self.flush_pending_switch();
                     self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
+                    if let Some(pending_h) = resumed {
+                        if self.st.wins.iter().any(|w| w.hwnd == pending_h) && self.st.active != pending_h {
+                            self.st.active = pending_h;
+                            self.note_active(pending_h);
+                        }
+                    }
+                    self.prepare_switch();
+                    self.switch_all = self.ordered_switch_list();
                     self.st.switch = self.switch_all.clone();
                     self.st.selected = 0;
                     self.st.drafts.remove(&Field::Filter);
@@ -1090,11 +1216,12 @@ impl App {
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
-                let to = self.st.switch.get(self.st.selected).copied();
-                self.end_switch(to.is_none());
-                if let Some(h) = to {
-                    wins::activate(h);
+                if self.st.switch.is_empty() {
+                    return;
                 }
+                let to = self.st.switch.get(self.st.selected).copied();
+                self.end_switch_done(to.is_none());
+                self.complete_switch(to);
             }
         }
     }
@@ -1134,7 +1261,23 @@ impl App {
             self.open(What::Switcher, Some(self.here()), None);
         }
     }
-    fn end_switch(&mut self, back: bool) {
+    fn end_switch_done(&mut self, back: bool) {
+        if back {
+            self.cancel_switch_anim();
+        }
+        // Hook already cleared `keys::SWITCHING` synchronously on Alt release; clearing it here could
+        // clobber a rapid consecutive Alt+Tab already in flight.
+        self.cancel(Tick::Switcher);
+        self.st.switch.clear();
+        self.switch_all.clear();
+        if self.panel() == Some(&What::Switcher) {
+            self.close(back);
+        }
+    }
+    pub fn end_switch(&mut self, back: bool) {
+        if back {
+            self.cancel_switch_anim();
+        }
         if self.panel() == Some(&What::Switcher) {
             self.close(back);
         } else {

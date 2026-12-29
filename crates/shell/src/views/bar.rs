@@ -62,7 +62,9 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
 }
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
+        Pill::Study | Pill::Timer => H,
         Pill::Toast => 62.0,
+        Pill::StudyDone(_) => 182.0,
         _ => PILL_H,
     }
 }
@@ -111,6 +113,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
     let w = |s: &'static str| Some((tr(s).to_string(), Act::Toggle(What::Widget(i))));
     match i {
         Island::Pill => Some(match st.pill() {
+            Pill::StudyDone(_) => return None,
             Pill::Toast => {
                 let t = st.toast.as_ref()?;
                 (
@@ -618,6 +621,8 @@ fn pill(f: &mut Flow, st: &State) {
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
             f.gap(16.0);
         }
+        Pill::StudyDone(done) => f.add(332.0, |ui, r| super::study::prompt(ui, r, done)),
+        Pill::Study => f.add(super::study::running_width(st, f.sh), super::study::running),
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
             let left = t.left().as_secs_f32();
@@ -629,18 +634,11 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(10.0);
             f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 15.0, 600, c.text);
             f.gap(8.0);
-            f.text(
-                if t.paused.is_some() {
-                    tr("Paused")
-                } else if t.focus {
-                    tr("Focus")
-                } else {
-                    tr("Timer")
-                },
-                12.5,
-                400,
-                c.dim,
-            );
+            let phase = if t.focus { tr("Focus") } else { tr("Timer") };
+            let label = if t.paused.is_some() { tr("Paused") } else { phase };
+            // Keep pause/resume under the pointer, even when the status label changes.
+            let other = if t.paused.is_some() { phase } else { tr("Paused") };
+            f.sized(label, other, 12.5, 400, c.dim);
             f.gap(10.0);
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);

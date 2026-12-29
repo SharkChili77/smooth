@@ -4,7 +4,7 @@
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
 use crate::effect::Effect;
 use crate::gfx::Gfx;
-use smooth_motion::{Animated, Spring};
+use smooth_motion::{Animated, PeelSprings, Spring};
 use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
@@ -86,6 +86,15 @@ pub struct Shape {
     pub radius: f32,
 }
 
+struct Reflection {
+    edge: SpriteVisual,
+    spot: SpriteVisual,
+    brush: CompositionRadialGradientBrush,
+    last: Option<(f32, f32, f32)>,
+    strength: f32,
+    dark: bool,
+}
+
 pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
@@ -93,6 +102,11 @@ pub struct Glass {
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     shadow: SpriteVisual,
+    shadow_opacity: Cell<f32>,
+    white: SpriteVisual,
+    white_opacity: Cell<f32>,
+    glass_mix: Cell<(f32, f32)>,
+    reflection: RefCell<Option<Reflection>>,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
     pub content: ContainerVisual,
@@ -139,7 +153,10 @@ impl Glass {
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
         let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [&backdrop, &tint] {
+        let white = c.CreateSpriteVisual()?;
+        white.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })?)?;
+        white.SetOpacity(0.0)?;
+        for v in [&backdrop, &tint, &white] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -171,6 +188,11 @@ impl Glass {
             backdrop,
             tint,
             shadow,
+            shadow_opacity: Cell::new(1.0),
+            white,
+            white_opacity: Cell::new(0.0),
+            glass_mix: Cell::new((1.0, 1.0)),
+            reflection: RefCell::new(None),
             rim,
             content,
             above,
@@ -280,6 +302,114 @@ impl Glass {
         [s.rect.x + s.rect.w * ax, s.rect.y + s.rect.h * ay, s.rect.w, s.rect.h, s.radius]
     }
 
+    // Reuse the native blur and the island clip. No screen textures or animation loop.
+    fn reflection(&self, strength: f32, dark: bool) -> Result<()> {
+        let mut slot = self.reflection.borrow_mut();
+        if let Some(r) = slot.as_mut() {
+            if strength == r.strength && dark == r.dark {
+                return Ok(());
+            }
+            if strength == 0.0 {
+                let kids = self.content.Parent()?.Children()?;
+                kids.Remove(&r.spot)?;
+                kids.Remove(&r.edge)?;
+                *slot = None;
+                return Ok(());
+            }
+        } else if strength == 0.0 {
+            return Ok(());
+        } else {
+            let c = &self.gfx.compositor;
+            let brush = c.CreateRadialGradientBrush()?;
+            let edge = c.CreateSpriteVisual()?;
+            let spot = c.CreateSpriteVisual()?;
+            let sheen = c.CreateLinearGradientBrush()?;
+            sheen.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            sheen.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            let cool = Color::from_hsl(213.0, 0.48, 0.61);
+            for (at, color) in [(0.0, Color::WHITE), (0.045, Color::WHITE.alpha(0.85)),
+                (0.14, Color::WHITE.alpha(0.36)), (0.43, Color::WHITE.alpha(0.035)),
+                (0.73, cool.alpha(0.055)), (0.90, cool.alpha(0.26)),
+                (0.965, Color::WHITE.alpha(0.58)), (1.0, Color::WHITE.alpha(0.92))] {
+                sheen.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(color))?)?;
+            }
+            for (at, color) in [(0.0, Color::WHITE), (0.30, Color::WHITE.alpha(0.72)),
+                (0.66, cool.alpha(0.34)), (1.0, cool.alpha(0.0))] {
+                brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(color))?)?;
+            }
+            edge.SetBrush(&sheen)?;
+            spot.SetBrush(&brush)?;
+            spot.SetOpacity(0.0)?;
+            let pos = self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?;
+            let size = self.expr(h!("Vector2(g.w, g.h)"))?;
+            for v in [&edge, &spot] {
+                v.StartAnimation(h!("Offset"), &pos)?;
+                v.StartAnimation(h!("Size"), &size)?;
+            }
+            let kids = self.content.Parent()?.Children()?;
+            kids.InsertBelow(&edge, &self.content)?;
+            if let Err(e) = kids.InsertBelow(&spot, &self.content) {
+                let _ = kids.Remove(&edge);
+                return Err(e);
+            }
+            *slot = Some(Reflection { edge, spot, brush, last: None, strength: 0.0, dark });
+        }
+        if let Some(r) = slot.as_mut() {
+            r.edge.SetOpacity(strength * if dark { 0.48 } else { 1.0 })?;
+            r.dark = dark;
+            r.strength = strength;
+            r.last = None;
+            r.spot.SetOpacity(0.0)?;
+        }
+        Ok(())
+    }
+
+    pub fn reflect(&self, point: Option<(f32, f32, f32)>) -> Result<()> {
+        let mut slot = self.reflection.borrow_mut();
+        let Some(r) = slot.as_mut() else { return Ok(()) };
+        if point == r.last {
+            return Ok(());
+        }
+        if let Some((x, y, aspect)) = point {
+            if r.last.map(|p| p.2) != Some(aspect) {
+                r.brush.SetEllipseRadius(Vector2 { X: 1.65 / aspect.max(1.0), Y: 1.12 })?;
+            }
+            r.brush.SetEllipseCenter(Vector2 { X: x.clamp(0.0, 1.0), Y: y.clamp(0.0, 1.0) * 0.55 })?;
+            if r.last.is_none() {
+                fade(&r.spot, None, r.strength * if r.dark { 0.32 } else { 1.0 }, Duration::from_millis(100), Duration::ZERO)?;
+            }
+        } else {
+            fade(&r.spot, None, 0.0, Duration::from_millis(210), Duration::ZERO)?;
+        }
+        r.last = point;
+        Ok(())
+    }
+
+    pub fn island_finish(&self, opacity: f32, white: f32, duration: Duration, strength: f32, dark: bool, clarity: f32) -> Result<()> {
+        let _ = self.reflection(strength, dark);
+        // Host backdrop samples the wallpaper behind the overlay. On white, mix in
+        // the actual edge fill below the island so dark wallpaper cannot muddy it.
+        let backdrop = 1.0 - white * (1.0 - (1.0 - clarity).powi(2)) * 0.965;
+        let tint = 1.0 - clarity * if dark { 0.30 } else { 0.52 + 0.27 * white };
+        let (last_backdrop, last_tint) = self.glass_mix.get();
+        if (last_backdrop - backdrop).abs() > 0.003 || (last_tint - tint).abs() > 0.003 {
+            fade(&self.backdrop, None, backdrop, duration, Duration::ZERO)?;
+            fade(&self.tint, None, tint, duration, Duration::ZERO)?;
+            self.glass_mix.set((backdrop, tint));
+        }
+        let white = white * (1.0 - clarity);
+        if (self.white_opacity.get() - white).abs() > 0.005 {
+            fade(&self.white, None, white, duration, Duration::ZERO)?;
+            fade(&self.rim, None, 1.0 - white, duration, Duration::ZERO)?;
+            self.white_opacity.set(white);
+        }
+        if (self.shadow_opacity.get() - opacity).abs() > 0.005 {
+            fade(&self.shadow, None, opacity, duration, Duration::ZERO)?;
+            self.shadow_opacity.set(opacity);
+        }
+        Ok(())
+    }
+
     /// Change the resting point without moving anything.
     pub fn set_anchor(&self, ax: f32, ay: f32) -> Result<()> {
         if self.anchor.get() == (ax, ay) {
@@ -350,6 +480,77 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
     }
+    /// Springy Q-bounce pop impulse around the glass anchor (e.g. bottom-center of the pill).
+    pub fn pop_bounce(&self, on: Option<Spring>) -> Result<()> {
+        let Some(on) = on else { return Ok(()) };
+        let t = self.target().rect;
+        let (ax, ay) = self.anchor.get();
+        self.root.SetCenterPoint(Vector3 { X: t.x + t.w * ax, Y: t.y + t.h * ay, Z: 0.0 })?;
+        scale(&self.root, Some(0.88), 1.0, Some(on), Duration::ZERO)
+    }
+    /// Tactile recoil when a floating card peels away from this capsule.
+    pub fn recoil(&self, on: Option<Spring>) -> Result<()> {
+        let Some(on) = on else { return Ok(()) };
+        if self.pressed.get() {
+            return Ok(());
+        }
+        let r = self.target().rect;
+        self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+        scale(&self.root, Some(0.968), 1.0, Some(on), Duration::ZERO)
+    }
+    /// Peel and expand outward from a source capsule `from` to final card `to`.
+    pub fn peel_in(&self, from: Shape, to: Shape, springs: PeelSprings, fade_time: Duration) -> Result<()> {
+        if fade_time.is_zero() {
+            self.move_to(to, None)?;
+            return self.show();
+        }
+        self.move_to(from, None)?;
+        self.visible.set(true);
+        self.fade_until.set(None);
+        self.root.SetIsVisible(true)?;
+        scale(&self.root, None, 1.0, None, Duration::ZERO)?;
+        fade(&self.root, Some(0.45), 1.0, fade_time.mul_f32(0.55), Duration::ZERO)?;
+        let now = Instant::now();
+        let target = self.numbers(to);
+        let axes = [springs.x, springs.y, springs.w, springs.h, springs.r];
+        let mut vals = self.values.borrow_mut();
+        for (i, a) in vals.iter_mut().enumerate() {
+            drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], axes[i], now)?;
+        }
+        Ok(())
+    }
+    /// Shrink back into a source capsule `to` and fade cleanly as it lands.
+    pub fn peel_out(&self, to: Shape, springs: PeelSprings, time: Duration) -> Result<()> {
+        if time.is_zero() || !self.visible() {
+            return self.hide();
+        }
+        self.visible.set(false);
+        self.fade_until.set(Some(Instant::now() + time));
+        let now = Instant::now();
+        let target = self.numbers(to);
+        let axes = [springs.x, springs.y, springs.w, springs.h, springs.r];
+        let mut vals = self.values.borrow_mut();
+        for (i, a) in vals.iter_mut().enumerate() {
+            drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], axes[i], now)?;
+        }
+        let fade_len = time.mul_f32(0.55);
+        let delay = time.saturating_sub(fade_len);
+        fade(&self.root, None, 0.0, fade_len, delay)
+    }
+    /// Stretch a visual inside `content` to fill the morphing glass shape.
+    pub fn stretch_layer(&self, v: &Visual) -> Result<()> {
+        v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+        v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)
+    }
+    /// Fade the whole glass out without changing its resting shape.
+    pub fn fade_out(&self, time: Duration) -> Result<()> {
+        if time.is_zero() || !self.visible() {
+            return self.hide();
+        }
+        self.visible.set(false);
+        self.fade_until.set(Some(Instant::now() + time));
+        fade(&self.root, None, 0.0, time, Duration::ZERO)
+    }
     /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
     pub fn lift(&self, dy: f32, on: Option<Spring>) -> Result<()> {
         if self.lifted.replace(dy) == dy {
@@ -375,6 +576,16 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
+    }
+    /// Spring-driven pop-in from a point (used for centered cards and menus).
+    pub fn pop_in_spring(&self, from: (f32, f32), start_scale: f32, spring: Option<Spring>, fade_time: Duration) -> Result<()> {
+        self.show()?;
+        if fade_time.is_zero() || spring.is_none() {
+            return Ok(());
+        }
+        self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
+        fade(&self.root, Some(0.0), 1.0, fade_time, Duration::ZERO)?;
+        scale(&self.root, Some(start_scale), 1.0, spring, Duration::ZERO)
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {

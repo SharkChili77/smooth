@@ -10,6 +10,8 @@ mod install;
 mod jobs;
 mod layout;
 mod overlay;
+mod edge_fill;
+mod focus;
 mod pick;
 mod render;
 mod search;

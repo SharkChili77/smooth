@@ -215,8 +215,16 @@ pub fn activate(h: isize) {
 }
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {
-    // Bring its open dialog, if there is one.
-    crate::util::foreground(unsafe { GetLastActivePopup(hwnd(h)) });
+    // Bring its open dialog, if there is a visible one; ignore hidden helper/owned popups.
+    unsafe {
+        let w = hwnd(h);
+        let pop = GetLastActivePopup(w);
+        let target = if !pop.is_invalid() && IsWindowVisible(pop).as_bool() { pop } else { w };
+        crate::util::foreground(target);
+        if target != w {
+            let _ = BringWindowToTop(w);
+        }
+    }
 }
 
 /// Let whoever wants to come to the front, as far as this is ours to give.
@@ -317,6 +325,52 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
 fn id_of(m: HMONITOR) -> isize {
     m.0 as isize
 }
+pub fn is_minimized(h: isize) -> bool {
+    unsafe { IsIconic(hwnd(h)).as_bool() }
+}
+/// Visible window bounds in physical screen pixels.
+pub fn frame_rect(h: isize) -> Option<Rect> {
+    unsafe {
+        let w = hwnd(h);
+        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, size_of::<RECT>() as u32).is_err() {
+            GetWindowRect(w, &mut r).ok()?;
+        }
+        let out = from(r);
+        (out.w > 1.0 && out.h > 1.0).then_some(out)
+    }
+}
+/// Where a minimized window will appear when restored, and on which monitor.
+pub fn restore_rect(h: isize) -> Option<(Rect, isize)> {
+    unsafe {
+        let w = hwnd(h);
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(w, &mut p).ok()?;
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut info).as_bool() {
+            return None;
+        }
+        let maximized = IsZoomed(w).as_bool() || (IsIconic(w).as_bool() && p.flags.contains(WPF_RESTORETOMAXIMIZED));
+        let r = if maximized {
+            from(info.rcWork)
+        } else {
+            let mut r = from(p.rcNormalPosition);
+            r.x += (info.rcWork.left - info.rcMonitor.left) as f32;
+            r.y += (info.rcWork.top - info.rcMonitor.top) as f32;
+            r
+        };
+        (r.w > 1.0 && r.h > 1.0).then_some((r, id_of(m)))
+    }
+}
+/// Temporarily suppress or re-enable Windows' own minimize/restore DWM transitions.
+pub fn set_transitions(h: isize, enabled: bool) -> bool {
+    let disable: i32 = i32::from(!enabled);
+    unsafe { DwmSetWindowAttribute(hwnd(h), DWMWA_TRANSITIONS_FORCEDISABLED, &disable as *const _ as _, size_of::<i32>() as u32).is_ok() }
+}
 pub fn minimize(h: isize) {
     unsafe {
         // A program that runs as administrator does not take this from us, but it does take the command of its own menu.
@@ -380,7 +434,19 @@ pub fn elevated(pid: u32) -> bool {
     }
 }
 
+// Tools3000 takes keyboard focus with a screen-sized window while selecting a region.
+// Changing the work area underneath it would resize the very window being captured.
+const CAPTURE_OVERLAY: &str = "Tools3000_CaptureOverlay";
+
+pub fn selecting_capture() -> bool {
+    let h = foreground();
+    h != 0 && class(hwnd(h)) == CAPTURE_OVERLAY
+}
+
 fn is_fullscreen_window(class: &str, style: WINDOW_STYLE, zoomed: bool, r: RECT, q: RECT) -> bool {
+    if class == CAPTURE_OVERLAY {
+        return false;
+    }
     if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "IslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame") {
         return false;
     }
@@ -423,6 +489,49 @@ pub fn fullscreen(h: isize) -> Option<isize> {
         is_fullscreen_window(&class(w), style, IsZoomed(w).as_bool(), r, i.rcMonitor).then_some(m.0 as isize)
     }
 }
+/// Walk the live stacking order. A focused dialog can sit above several maximized apps.
+pub fn top_maximized(windows: &[Win], monitor: &crate::util::Monitor, bottom: [i32; 2]) -> Option<isize> {
+    struct Search<'a> {
+        windows: &'a [Win],
+        monitor: &'a crate::util::Monitor,
+        bottom: [i32; 2],
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn visit(w: HWND, param: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(param.0 as *mut Search<'_>) };
+        if search.windows.iter().any(|app| app.hwnd == id(w)) && maximized_at(w, search.monitor, search.bottom) {
+            search.found = Some(id(w));
+            return false.into();
+        }
+        true.into()
+    }
+    let mut search = Search { windows, monitor, bottom, found: None };
+    unsafe { let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut _ as isize)); }
+    search.found
+}
+
+fn maximized_at(w: HWND, monitor: &crate::util::Monitor, bottom: [i32; 2]) -> bool {
+    unsafe {
+        if IsIconic(w).as_bool() || !IsWindowVisible(w).as_bool()
+            || MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST).0 as isize != monitor.id || cloaked(w)
+        {
+            return false;
+        }
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut _ as _, size_of::<RECT>() as u32).is_err() {
+            return false;
+        }
+        // Custom chrome can include the resize border, or fill the work area without WS_MAXIMIZE.
+        let border = (12.0 * monitor.scale).ceil() as u32;
+        let distance = bottom.map(|y| frame.bottom.abs_diff(y));
+        if distance[0].min(distance[1]) > border {
+            return false;
+        }
+        IsZoomed(w).as_bool() || (frame.left.abs_diff(monitor.x) <= 2 && frame.top.abs_diff(monitor.y) <= 2
+            && frame.right.abs_diff(monitor.x + monitor.w) <= 2 && distance[0].min(distance[1]) <= 2)
+    }
+}
+
 /// Does what is visible of a window reach into this part of a monitor (`left, top, right, bottom`)?
 pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
     unsafe {
@@ -527,6 +636,8 @@ pub fn hide_bubble(h: isize) {
 pub enum Change {
     /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
     List,
+    /// A window started minimizing.
+    Minimized(isize),
     /// Another process took the foreground.
     Foreground,
     /// The window in front moved or changed size; only with `FOLLOW`.
@@ -560,6 +671,7 @@ pub fn watch(post: Post<Change>) {
                 follow(h);
                 Change::Foreground
             }
+            EVENT_SYSTEM_MINIMIZESTART => Change::Minimized(id(h)),
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => Change::List,
             EVENT_OBJECT_LOCATIONCHANGE => {
@@ -692,6 +804,7 @@ mod tests {
         let over = RECT { left: -7, top: -7, right: 2567, bottom: 1607 };
         assert!(is_fullscreen_window("Chrome_WidgetWin_1", WS_POPUP, false, screen, screen));
         assert!(is_fullscreen_window("UnityWndClass", WINDOW_STYLE(0), false, screen, screen));
+        assert!(!is_fullscreen_window("Tools3000_CaptureOverlay", WS_POPUP, false, screen, screen));
         assert!(is_fullscreen_window("Chrome_WidgetWin_1", WS_MAXIMIZE | WS_SYSMENU, true, screen, screen), "a video in a browser that was maximised");
         assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE, true, over, screen));
         assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_POPUP | WS_THICKFRAME | WS_MAXIMIZE, true, screen, screen));
