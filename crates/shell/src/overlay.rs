@@ -430,6 +430,14 @@ impl Overlay {
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+        self.restyle_inner(st, motion, solid, wall, Duration::ZERO)
+    }
+
+    pub fn restyle_smooth(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, time: Duration) -> Result<()> {
+        self.restyle_inner(st, motion, solid, wall, time)
+    }
+
+    fn restyle_inner(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, time: Duration) -> Result<()> {
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
@@ -448,16 +456,79 @@ impl Overlay {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             // As in `refresh`, one that fails does not keep the others from it.
-            done = done.and(s.redo(&cx, &self.style));
+            let r = if time.is_zero() { s.redo(&cx, &self.style) } else { s.transition(&cx, &self.style, time) };
+            done = done.and(r);
         }
         if let Some(b) = &self.band {
-            b.style(&self.style, &st.pal)?;
+            if time.is_zero() {
+                b.style(&self.style, &st.pal)?;
+            } else {
+                b.restyle_smooth(&self.style, &st.pal, time)?;
+            }
         }
+        self.apply_finish(st, motion, time);
         self.target = None;
         if let Some((l, _)) = self.line.take() {
             self.bars.Children()?.Remove(&l.visual)?;
         }
         done.and(self.touch.tint(Self::glow(st)))
+    }
+
+    pub fn has_maximized(&self, st: &State) -> bool {
+        if self.fill.maximized() {
+            return true;
+        }
+        let m = &self.m;
+        let strip = layout::strip(st);
+        let normal = m.scale * st.cfg.general.size / 100.0;
+        let small = if st.cfg.bar.compact_on_maximize { m.scale * 0.88 } else { normal };
+        let bottoms = [m.y + m.h - (strip * normal).round() as i32, m.y + m.h - (strip * small).round() as i32];
+        self.strip.is_some() && !self.kept_off && smooth_platform::wins::top_maximized(&st.wins, m, bottoms).is_some()
+    }
+
+    pub fn screen_luma(&self, st: &State) -> Option<f32> {
+        let m = &self.m;
+        let h = (layout::strip(st) * self.scale).round() as i32;
+        let sample_y = match st.cfg.bar.edge {
+            Edge::Top => (m.y + h + 10).min(m.y + m.h - 2),
+            _ => (m.y + m.h - h - 10).max(m.y + 1),
+        };
+        smooth_platform::image::bottom_luma(m.x, sample_y, m.w)
+    }
+
+    fn apply_finish(&self, st: &State, motion: Motion, fade: Duration) {
+        let bar = &st.cfg.bar;
+        let look = &st.cfg.look;
+        let dynamic = look.dynamic_islands && st.look.transparency && look.glass != smooth_core::config::Glass::Solid;
+        let base_strength = if dynamic { look.reflection_percent as f32 / 100.0 } else { 0.0 };
+        let base_clarity = if dynamic { look.clarity_percent as f32 / 100.0 } else { 0.0 };
+        for (_, surface) in &self.bar {
+            let light = if matches!(surface.what, What::Island(_)) {
+                self.fill.lightness(surface.rect.cx() / self.ctx.w)
+            } else {
+                0.0
+            };
+            let opacity = 1.0 - light * (1.0 - bar.light_shadow_percent as f32 / 100.0);
+            let white = if bar.white_islands && !st.pal.dark { light * light } else { 0.0 };
+            let show_dynamic = dynamic && matches!(surface.what, What::Island(i) if i != Island::ShowDesktop);
+            let strength = if show_dynamic { base_strength } else { 0.0 };
+            let clarity = if show_dynamic { base_clarity } else { 0.0 };
+            let _ = surface.glass.island_finish(opacity, white, fade, strength, st.pal.dark, clarity);
+            if motion.reduced {
+                let _ = surface.glass.reflect(None);
+            }
+        }
+        self.apply_panel_finish(st, fade);
+    }
+
+    fn apply_panel_finish(&self, st: &State, fade: Duration) {
+        let look = &st.cfg.look;
+        let dynamic = look.dynamic_islands && st.look.transparency && look.glass != smooth_core::config::Glass::Solid;
+        let strength = if dynamic && st.pal.dark { look.reflection_percent as f32 / 100.0 * 0.65 } else { 0.0 };
+        let clarity = if dynamic && st.pal.dark { look.clarity_percent as f32 / 100.0 } else { 0.0 };
+        for surface in [&self.pop, &self.sheet].into_iter().flatten() {
+            let _ = surface.glass.panel_finish(strength, st.pal.dark, clarity, fade);
+        }
     }
 
     pub fn update_fill(&mut self, st: &State, motion: Motion) -> bool {
@@ -493,24 +564,7 @@ impl Overlay {
         let time = |ms: u16| if motion.reduced { Duration::ZERO } else { Duration::from_millis(ms.into()) };
         let fade = time(bar.fill_fade_ms);
         let _ = self.fill.update(source, m, height, work_bottom, bar.fill_on_maximize, time(bar.fill_motion_ms), fade);
-        for (_, surface) in &self.bar {
-            let light = if matches!(surface.what, What::Island(_)) {
-                self.fill.lightness(surface.rect.cx() / self.ctx.w)
-            } else {
-                0.0
-            };
-            let opacity = 1.0 - light * (1.0 - bar.light_shadow_percent as f32 / 100.0);
-            let white = if bar.white_islands && !st.pal.dark { light * light } else { 0.0 };
-            let look = &st.cfg.look;
-            let dynamic = look.dynamic_islands && st.look.transparency && look.glass != smooth_core::config::Glass::Solid
-                && matches!(surface.what, What::Island(i) if i != Island::ShowDesktop);
-            let strength = if dynamic { look.reflection_percent as f32 / 100.0 } else { 0.0 };
-            let clarity = if dynamic { look.clarity_percent as f32 / 100.0 } else { 0.0 };
-            let _ = surface.glass.island_finish(opacity, white, fade, strength, st.pal.dark, clarity);
-            if motion.reduced {
-                let _ = surface.glass.reflect(None);
-            }
-        }
+        self.apply_finish(st, motion, fade);
         // Keep the preference intact. Each monitor can have a different effective size.
         let scale = if active && self.fill.maximized() { small } else { normal };
         if scale != self.scale {
@@ -948,6 +1002,7 @@ impl Overlay {
                 (None, None) => {}
             }
         }
+        self.apply_panel_finish(st, Duration::ZERO);
         note(self.haul(st, motion, shown.cargo.as_ref(), dirty));
         if self.cargo.is_none() {
             self.pictures(motion);

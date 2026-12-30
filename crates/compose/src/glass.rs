@@ -110,6 +110,9 @@ pub struct Glass {
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    tint_stops: Vec<CompositionColorGradientStop>,
+    meniscus: SpriteVisual,
+    meniscus_opacity: Cell<f32>,
     /// Hardly a trace of white, and only while the glass is drawn anew.
     veil: SpriteVisual,
     shadow: SpriteVisual,
@@ -119,6 +122,8 @@ pub struct Glass {
     glass_mix: Cell<(f32, f32)>,
     reflection: RefCell<Option<Reflection>>,
     rim: ShapeVisual,
+    rim_shape: CompositionSpriteShape,
+    rim_stops: Vec<CompositionColorGradientStop>,
     /// Clipped to the shape; its origin is the overlay's origin.
     pub content: ContainerVisual,
     /// Not clipped; its origin is the overlay's origin too.
@@ -164,12 +169,49 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint, white, veil) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        let (backdrop, tint, meniscus, white, veil) = (
+            c.CreateSpriteVisual()?,
+            c.CreateSpriteVisual()?,
+            c.CreateSpriteVisual()?,
+            c.CreateSpriteVisual()?,
+            c.CreateSpriteVisual()?,
+        );
+        let tint_brush = c.CreateLinearGradientBrush()?;
+        tint_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        tint_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        let mut tint_stops = Vec::with_capacity(4);
+        for offset in [0.0_f32, 0.22, 0.78, 1.0] {
+            let stop = c.CreateColorGradientStop()?;
+            stop.SetOffset(offset)?;
+            tint_brush.ColorStops()?.Append(&stop)?;
+            tint_stops.push(stop);
+        }
+        tint.SetBrush(&tint_brush)?;
+
+        // iOS 26/27 spherical dark liquid glass sheen: top curved crown, deep crystal center, bottom caustic glint.
+        let meniscus_brush = c.CreateLinearGradientBrush()?;
+        meniscus_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        meniscus_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        let cool = Color::from_hsl(214.0, 0.50, 0.76);
+        for (at, col) in [
+            (0.0, Color::WHITE.alpha(0.24)),
+            (0.055, Color::WHITE.alpha(0.11)),
+            (0.16, Color::WHITE.alpha(0.02)),
+            (0.50, Color::BLACK.alpha(0.18)),
+            (0.85, cool.alpha(0.03)),
+            (0.955, cool.alpha(0.11)),
+            (1.0, Color::WHITE.alpha(0.18)),
+        ] {
+            meniscus_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
+        }
+        meniscus.SetBrush(&meniscus_brush)?;
+        meniscus.SetOpacity(0.0)?;
+
         white.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })?)?;
         white.SetOpacity(0.0)?;
         veil.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 1, R: 255, G: 255, B: 255 })?)?;
         veil.SetOpacity(0.0)?;
-        for v in [&backdrop, &tint, &white, &veil] {
+        for v in [&backdrop, &tint, &meniscus, &white, &veil] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -186,6 +228,17 @@ impl Glass {
         line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0), Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
+        let rim_brush = c.CreateLinearGradientBrush()?;
+        rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        let mut rim_stops = Vec::with_capacity(5);
+        for offset in [0.0_f32, 0.16, 0.50, 0.86, 1.0] {
+            let stop = c.CreateColorGradientStop()?;
+            stop.SetOffset(offset)?;
+            rim_brush.ColorStops()?.Append(&stop)?;
+            rim_stops.push(stop);
+        }
+        shape.SetStrokeBrush(&rim_brush)?;
         rim.Shapes()?.Append(&shape)?;
 
         let kids = root.Children()?;
@@ -200,6 +253,9 @@ impl Glass {
             props,
             backdrop,
             tint,
+            tint_stops,
+            meniscus,
+            meniscus_opacity: Cell::new(0.0),
             veil,
             shadow,
             shadow_opacity: Cell::new(1.0),
@@ -208,6 +264,8 @@ impl Glass {
             glass_mix: Cell::new((1.0, 1.0)),
             reflection: RefCell::new(None),
             rim,
+            rim_shape: shape,
+            rim_stops,
             content,
             above,
             anchor: Cell::new((0.0, 0.0)),
@@ -239,13 +297,21 @@ impl Glass {
     }
 
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+        self.apply_style(s, p, Duration::ZERO)
+    }
+
+    pub fn restyle_smooth(&self, s: &GlassStyle, p: &Palette, time: Duration) -> Result<()> {
+        self.apply_style(s, p, time)
+    }
+
+    fn apply_style(&self, s: &GlassStyle, p: &Palette, time: Duration) -> Result<()> {
         let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
+                    // Raw blur washes colours out; put some life back (higher chroma boost in dark liquid glass).
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.72 } else { 1.35 });
                     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
@@ -277,21 +343,20 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
-        let tint = c.CreateLinearGradientBrush()?;
-        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
-        self.tint.SetBrush(&tint)?;
 
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
-        let line = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
-        line.SetStrokeBrush(&rim)?;
-        line.SetStrokeThickness(if p.edge.is_some() { 2.0 } else { 1.0 })?;
+        animate_stops(c, &self.tint_stops, &tint_stop_colors(p), time)?;
+        animate_stops(c, &self.rim_stops, &rim_stop_colors(p), time)?;
+        self.rim_shape.SetStrokeThickness(if p.edge.is_some() { 2.0 } else if p.dark { 1.25 } else { 1.0 })?;
+
+        let meniscus = if p.dark && p.edge.is_none() { 1.0 } else { 0.0 };
+        self.meniscus_opacity.set(meniscus);
+        let meniscus_shown = if self.bare.get() { 0.0 } else { meniscus };
+        if time.is_zero() {
+            self.meniscus.StopAnimation(h!("Opacity"))?;
+            self.meniscus.SetOpacity(meniscus_shown)?;
+        } else {
+            fade(&self.meniscus, None, meniscus_shown, time, Duration::ZERO)?;
+        }
 
         let Some(shadow) = &s.shadow else { return self.shadow.SetBrush(None::<&CompositionBrush>) };
         self.shadow.SetBrush(shadow)?;
@@ -373,7 +438,7 @@ impl Glass {
             *slot = Some(Reflection { edge, spot, brush, last: None, strength: 0.0, dark });
         }
         if let Some(r) = slot.as_mut() {
-            r.edge.SetOpacity(strength * if dark { 0.48 } else { 1.0 })?;
+            r.edge.SetOpacity(strength * if dark { 0.65 } else { 1.0 })?;
             r.dark = dark;
             r.strength = strength;
             r.last = None;
@@ -394,12 +459,29 @@ impl Glass {
             }
             r.brush.SetEllipseCenter(Vector2 { X: x.clamp(0.0, 1.0), Y: y.clamp(0.0, 1.0) * 0.55 })?;
             if r.last.is_none() {
-                fade(&r.spot, None, r.strength * if r.dark { 0.32 } else { 1.0 }, Duration::from_millis(100), Duration::ZERO)?;
+                fade(&r.spot, None, r.strength * if r.dark { 0.72 } else { 1.0 }, Duration::from_millis(100), Duration::ZERO)?;
             }
         } else {
             fade(&r.spot, None, 0.0, Duration::from_millis(210), Duration::ZERO)?;
         }
         r.last = point;
+        Ok(())
+    }
+
+    pub fn panel_finish(&self, strength: f32, dark: bool, clarity: f32, duration: Duration) -> Result<()> {
+        let _ = self.reflection(strength, dark);
+        let tint = 1.0 - clarity * if dark { 0.28 } else { 0.0 };
+        let (last_backdrop, last_tint) = self.glass_mix.get();
+        if (last_backdrop - 1.0).abs() > 0.003 || (last_tint - tint).abs() > 0.003 {
+            fade(&self.backdrop, None, 1.0, duration, Duration::ZERO)?;
+            fade(&self.tint, None, tint, duration, Duration::ZERO)?;
+            self.glass_mix.set((1.0, tint));
+        }
+        if self.white_opacity.get() > 0.005 {
+            fade(&self.white, None, 0.0, duration, Duration::ZERO)?;
+            fade(&self.rim, None, 1.0, duration, Duration::ZERO)?;
+            self.white_opacity.set(0.0);
+        }
         Ok(())
     }
 
@@ -512,7 +594,8 @@ impl Glass {
             return Ok(());
         }
         let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
-        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))
+        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))?;
+        fade(&self.meniscus, None, if on { 0.0 } else { self.meniscus_opacity.get() }, time, Duration::ZERO)
     }
     /// It ends where windows begin, so it throws no shadow on them.
     pub fn flat(&self) -> Result<()> {
@@ -818,4 +901,56 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+fn tint_stop_colors(p: &Palette) -> [Color; 4] {
+    if p.dark && p.edge.is_none() {
+        [
+            p.tint.0.mix(Color::WHITE, 0.045),
+            p.tint.0.mix(p.tint.1, 0.55),
+            p.tint.1,
+            p.tint.1.mix(p.accent, 0.10).mix(Color::WHITE, 0.05),
+        ]
+    } else {
+        [p.tint.0, p.tint.0.mix(p.tint.1, 0.22), p.tint.0.mix(p.tint.1, 0.78), p.tint.1]
+    }
+}
+
+fn rim_stop_colors(p: &Palette) -> [Color; 5] {
+    if p.dark && p.edge.is_none() {
+        if p.rim.0.a <= 0.001 {
+            return [Color::WHITE.alpha(0.0); 5];
+        }
+        let peak = p.rim.0.a.max(0.42);
+        let bot = p.rim.1.a.max(0.22);
+        let cool = Color::from_hsl(212.0, 0.44, 0.90);
+        [
+            Color::WHITE.alpha((peak * 1.15).min(0.62)),
+            Color::WHITE.alpha(peak * 0.42),
+            Color::WHITE.alpha(peak * 0.16),
+            cool.alpha(bot * 0.75),
+            cool.alpha((bot * 1.4).min(0.42)),
+        ]
+    } else {
+        [0.0_f32, 0.16, 0.50, 0.86, 1.0].map(|t| p.rim.0.mix(p.rim.1, t))
+    }
+}
+
+fn animate_stops(c: &Compositor, stops: &[CompositionColorGradientStop], colors: &[Color], duration: Duration) -> Result<()> {
+    for (stop, &color) in stops.iter().zip(colors.iter()) {
+        let target = ui_color(color);
+        if duration.is_zero() {
+            stop.StopAnimation(h!("Color"))?;
+            stop.SetColor(target)?;
+        } else {
+            let anim = c.CreateColorKeyFrameAnimation()?;
+            let curve = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.3, Y: 0.0 }, Vector2 { X: 0.25, Y: 1.0 })?;
+            anim.InsertKeyFrameWithEasingFunction(1.0, target, &curve)?;
+            anim.SetDuration(span(duration))?;
+            if stop.StartAnimation(h!("Color"), &anim).is_err() {
+                stop.SetColor(target)?;
+            }
+        }
+    }
+    Ok(())
 }

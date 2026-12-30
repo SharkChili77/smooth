@@ -430,6 +430,9 @@ pub struct App {
     /// Top-level windows currently kept with `DWMWA_TRANSITIONS_FORCEDISABLED` so Windows never
     /// plays its own bottom-left minimize animation alongside Smooth's dock flight.
     suppressed_transitions: HashSet<isize>,
+    /// Whether the visible desktop/background behind the dock currently looks dark.
+    desktop_dark: bool,
+    luma_at: Instant,
     quit: bool,
 }
 
@@ -598,6 +601,8 @@ impl App {
             mru: Vec::new(),
             restore_transitions: vec![],
             suppressed_transitions: HashSet::new(),
+            desktop_dark: true,
+            luma_at: Instant::now(),
             quit: false,
         };
         a.tidy();
@@ -942,14 +947,49 @@ impl App {
                     self.after(Tick::EdgeFill, 120);
                     return;
                 }
-                let solid = self.solid();
-                let use_wall = self.wallpaper_glass();
+                let mut scale_changed = false;
                 for screen in &mut self.screens {
-                    if screen.update_fill(&self.st, self.motion) {
+                    scale_changed |= screen.update_fill(&self.st, self.motion);
+                }
+                let now = Instant::now();
+                let primary_maximized = self
+                    .screens
+                    .iter()
+                    .find(|s| s.m.id == self.st.monitor)
+                    .or_else(|| self.screens.first())
+                    .is_some_and(|s| s.has_maximized(&self.st));
+                if self.st.cfg.look.desktop_liquid_glass && !primary_maximized && !self.game && now >= self.luma_at {
+                    self.luma_at = now + Duration::from_millis(240);
+                    let luma = self
+                        .screens
+                        .iter()
+                        .find(|s| s.m.id == self.st.monitor)
+                        .or_else(|| self.screens.first())
+                        .and_then(|s| s.screen_luma(&self.st));
+                    if let Some(y) = luma {
+                        if y < 115.0 {
+                            self.desktop_dark = true;
+                        } else if y > 145.0 {
+                            self.desktop_dark = false;
+                        }
+                    }
+                }
+                if self.screen_dark() != self.st.pal.dark {
+                    self.look();
+                    let fade = if self.motion.reduced {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(self.st.cfg.bar.fill_fade_ms.max(240) as u64)
+                    };
+                    self.restyle_smooth(fade);
+                } else if scale_changed {
+                    let solid = self.solid();
+                    let use_wall = self.wallpaper_glass();
+                    for screen in &mut self.screens {
                         let wall = self.walls.get(&screen.m.id).filter(|_| use_wall);
                         let _ = screen.restyle(&self.st, self.motion, solid, wall);
-                        self.dirty = topic::ALL;
                     }
+                    self.dirty = topic::ALL;
                 }
                 self.after(Tick::EdgeFill, if self.game || self.run.trial { 1000 } else { 120 });
             }
@@ -2087,6 +2127,27 @@ impl App {
             self.dirty |= topic::ALL;
         }
     }
+    fn screen_dark(&self) -> bool {
+        let cfg = &self.st.cfg;
+        if self.st.contrast.is_some() || !cfg.look.desktop_liquid_glass {
+            return match cfg.look.theme {
+                Theme::Dark => true,
+                Theme::Light => false,
+                Theme::Auto => self.st.look.dark,
+            };
+        }
+        match cfg.look.theme {
+            Theme::Dark => true,
+            Theme::Light | Theme::Auto => {
+                let primary = self.screens.iter().find(|s| s.m.id == self.st.monitor).or_else(|| self.screens.first());
+                if primary.is_some_and(|s| s.has_maximized(&self.st)) {
+                    false
+                } else {
+                    self.desktop_dark
+                }
+            }
+        }
+    }
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let sys = self.st.look;
@@ -2094,12 +2155,8 @@ impl App {
         smooth_core::i18n::set_typed(&util::typed_languages());
         self.region();
         self.st.rtl = smooth_core::i18n::rtl();
+        let dark = self.screen_dark();
         let cfg = &self.st.cfg;
-        let dark = match cfg.look.theme {
-            Theme::Dark => true,
-            Theme::Light => false,
-            Theme::Auto => sys.dark,
-        };
         let accent = match cfg.look.accent.as_str() {
             "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
             // The file can say any colour, also one that would be lost on dark glass.
@@ -2147,11 +2204,21 @@ impl App {
         self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && (!util::live_glass() || self.st.saving()))
     }
     pub fn restyle(&mut self) {
+        self.restyle_inner(Duration::ZERO);
+    }
+    pub fn restyle_smooth(&mut self, time: Duration) {
+        self.restyle_inner(time);
+    }
+    fn restyle_inner(&mut self, time: Duration) {
         let solid = self.solid();
         let use_wall = self.wallpaper_glass();
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
-            let _ = s.restyle(&self.st, self.motion, solid, wall);
+            let _ = if time.is_zero() {
+                s.restyle(&self.st, self.motion, solid, wall)
+            } else {
+                s.restyle_smooth(&self.st, self.motion, solid, wall, time)
+            };
         }
         self.dirty = topic::ALL;
     }

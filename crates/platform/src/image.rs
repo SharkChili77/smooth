@@ -390,6 +390,45 @@ pub fn edge_colors(source: isize, x: i32, work_bottom: i32, width: i32, previous
     Some((colors, seam))
 }
 
+/// Sample average screen luminance across a 1px horizontal row at `(x, y)` (outside Smooth's own bars).
+pub fn bottom_luma(x: i32, y: i32, width: i32) -> Option<f32> {
+    if width <= 0 {
+        return None;
+    }
+    let row = unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, 1);
+        let pixels = if dc.is_invalid() || bitmap.is_invalid() {
+            None
+        } else {
+            let old = SelectObject(dc, bitmap.into());
+            let copied = BitBlt(dc, 0, 0, width, 1, Some(screen), x, y, SRCCOPY).is_ok();
+            let _ = SelectObject(dc, old);
+            if copied { from_hbitmap(bitmap) } else { None }
+        };
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        pixels?
+    };
+    let px = row.bgra.as_chunks::<4>().0;
+    if px.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0_f32;
+    let pts = [15, 32, 50, 68, 85];
+    for p in pts {
+        let idx = (px.len() * p / 100).min(px.len() - 1);
+        let q = px[idx];
+        sum += luma_rgb(q[2], q[1], q[0]);
+    }
+    Some(sum / pts.len() as f32)
+}
+
 /// Pixels of a GDI bitmap. Frees nothing.
 pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
     unsafe {

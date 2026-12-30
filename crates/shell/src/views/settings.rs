@@ -357,6 +357,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         ],
         Page::Look => &[
             "look.theme",
+            "look.desktop_liquid_glass",
             "look.glass",
             "look.dynamic_islands",
             "look.clarity_percent",
@@ -599,6 +600,14 @@ fn look(l: &mut List) {
         l.note(tr("A contrast theme is switched on in Windows, so its colours are used here too."));
     } else {
         l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
+        if cfg.look.theme != Theme::Dark {
+            l.toggle(
+                tr("Desktop dark liquid glass"),
+                tr("Use iOS-style dark liquid glass on desktop, and switch back on maximised or bright screens"),
+                cfg.look.desktop_liquid_glass,
+                |c| c.look.desktop_liquid_glass ^= true,
+            );
+        }
         if st.look.transparency {
             l.pick(
                 tr("Background"),

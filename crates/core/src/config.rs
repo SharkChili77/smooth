@@ -448,6 +448,7 @@ pub struct Switcher {
 #[serde(default)]
 pub struct Look {
     pub theme: Theme,
+    pub desktop_liquid_glass: bool,
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
@@ -1128,6 +1129,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::Auto,
+            desktop_liquid_glass: true,
             glass: Glass::Live,
             tint: 0.62,
             dynamic_islands: true,

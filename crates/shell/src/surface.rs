@@ -3,7 +3,7 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{fade, fade_late, go, scale, zoom};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
@@ -1330,6 +1330,40 @@ impl Surface {
             b.resume(cx, &self.what, old.scroll)?;
         }
         std::mem::replace(&mut self.page, next).remove(&self.glass);
+        Ok(())
+    }
+    /// Smoothly morph glass and cross-fade painted content when transitioning themes.
+    pub fn transition(&mut self, cx: &Cx, style: &GlassStyle, time: Duration) -> Result<()> {
+        if time.is_zero() {
+            return self.redo(cx, style);
+        }
+        self.glass.restyle_smooth(style, &cx.st.pal, time)?;
+        for (p, _) in self.old.drain(..) {
+            p.remove(&self.glass);
+        }
+        let mut next = Page::new(cx, &self.glass)?;
+        let mut fill = || -> Result<()> {
+            next.paint(cx, &self.glass, &self.what, self.rect, false)?;
+            if let Some(b) = &mut next.body {
+                if let Some(old) = &self.page.body {
+                    b.resume(cx, &self.what, old.scroll)?;
+                }
+            }
+            if let Some(b) = &mut next.day {
+                if let Some(old) = &self.page.day {
+                    b.resume(cx, &self.what, old.scroll)?;
+                }
+            }
+            Ok(())
+        };
+        fill().inspect_err(|_| next.remove(&self.glass))?;
+        let in_time = time.mul_f32(0.75).max(Duration::from_millis(80));
+        fade(&next.root, Some(0.0), 1.0, in_time, Duration::ZERO)?;
+        fade(&next.above, Some(0.0), 1.0, in_time, Duration::ZERO)?;
+        let was = std::mem::replace(&mut self.page, next);
+        fade_late(&was.root, 0.0, time, Duration::ZERO)?;
+        fade_late(&was.above, 0.0, time, Duration::ZERO)?;
+        self.old.push((was, Instant::now() + time));
         Ok(())
     }
     /// A point of the overlay as a point of the page, if it is on this glass.
