@@ -152,6 +152,17 @@ pub fn widget_owner(what: &What) -> Option<Island> {
 }
 /// Opening one panel closes the one before, which can move its island.
 pub fn anchored(what: &What, from: Rect, places: &[(Island, Rect)]) -> Rect {
+    if matches!(what, What::StudyDial) {
+        if let Some((_, pill)) = places.iter().find(|p| p.0 == Island::Pill) {
+            if from.w > 1.0 && from.h > 1.0 && pill.contains(from.cx(), from.cy()) {
+                return from;
+            }
+            if pill.w > pill.h + 10.0 {
+                return rect(pill.x + 7.0, pill.cy() - 13.0, 26.0, 26.0);
+            }
+            return *pill;
+        }
+    }
     let Some(island) = widget_owner(what) else { return from };
     places.iter().find(|p| p.0 == island).map_or(from, |p| p.1)
 }

@@ -974,6 +974,14 @@ pub struct Home {
     /// The break that starts by itself afterwards; 0 for none.
     pub break_minutes: i64,
     pub dial_sound: bool,
+    /// Clicking the left ring of the running focus pill opens a circular watch dial.
+    pub focus_dial: bool,
+    /// Diameter of the circular watch dial in UI units.
+    pub focus_dial_size: i64,
+    /// Seconds adjusted per rotary detent on the watch dial.
+    pub focus_dial_step: i64,
+    /// Animated liquid wave fill inside the circular watch dial.
+    pub focus_dial_wave: bool,
     pub focus_presets: [i64; 2],
     /// Minutes on the two buttons for a timer.
     pub timers: [i64; 2],
@@ -981,6 +989,11 @@ pub struct Home {
     pub remind_minutes: i64,
     /// Ring when a timer ends, instead of a short sound.
     pub ring: bool,
+}
+
+impl Home {
+    pub const DIAL_MIN: f32 = 210.0;
+    pub const DIAL_MAX: f32 = 320.0;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1276,6 +1289,10 @@ impl Default for Home {
             focus_minutes: 25,
             break_minutes: 5,
             dial_sound: true,
+            focus_dial: true,
+            focus_dial_size: 260,
+            focus_dial_step: 60,
+            focus_dial_wave: true,
             focus_presets: [5, 10],
             timers: [5, 15],
             remind_minutes: 0,

@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Home,
+    /// Circular watch dial sphere opened from the running focus ring.
+    StudyDial,
     /// The music card of Home on its own.
     Player,
     /// The whole month, which the clock can open.
@@ -209,6 +211,7 @@ pub enum Slide {
     SwitchFadeMs,
     SwitchGrain,
     Preset(usize),
+    FocusDialSize,
     Growth,
     Recent,
     Distance,
@@ -315,6 +318,8 @@ pub enum Act {
     StudyStart(bool),
     StudyPause,
     StudyStop,
+    StudySphere,
+    StudyDialNudge(i64),
     TimerPause,
     TimerStop,
     Stopwatch,

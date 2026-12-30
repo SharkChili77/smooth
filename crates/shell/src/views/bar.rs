@@ -1590,6 +1590,9 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
                     11.0,
                     c.dim,
                 );
+                if matches!(what, Pill::Study) && ui.st.cfg.home.focus_dial {
+                    ui.spot(r, tr("Watch dial"), 14.0, Act::Toggle(What::StudyDial));
+                }
             });
             f.gap(2.0);
             f.sized(&time, &time.replace(|c: char| c.is_ascii_digit(), "0"), 12.5, 600, c.text);

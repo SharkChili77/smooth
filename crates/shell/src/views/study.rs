@@ -1,11 +1,12 @@
 //! Native focus controls. Digits and tick marks share a cylindrical projection.
 use crate::{
     focus::{minutes, Drum},
-    state::{Act, Field, State},
+    state::{Act, Field, State, What},
     ui::*,
 };
 use smooth_compose::{painter::Shared, Align};
 use smooth_core::{color::Color, date::countdown, i18n::tr, rect, Rect};
+use std::time::Instant;
 
 fn glass(ui: &mut Ui, b: Rect, color: Color, icon: char, text: &str, act: Act) {
     let radius = b.h / 2.0;
@@ -266,6 +267,9 @@ pub fn running(ui: &mut Ui, r: Rect) {
     ui.p.circle(ring.cx(), ring.cy(), 9.2, ink.alpha(if paused { 0.08 } else if c.dark { 0.16 } else { 0.11 }));
     ui.p.ring(ring.cx(), ring.cy(), 11.6, 2.2, left / t.total.max(1) as f32, ink, ink.alpha(if c.dark { 0.18 } else { 0.15 }));
     ui.p.icon(if t.focus { g::FOCUS } else { g::CLOCK }, ring, 11.0, ink);
+    let ring_act = if ui.st.cfg.home.focus_dial { Act::Toggle(What::StudyDial) } else { Act::Toggle(What::Home) };
+    let ring_tip = if ui.st.cfg.home.focus_dial { tr("Watch dial") } else { tr("Details") };
+    ui.spot(ring, ring_tip, 13.0, ring_act);
     let label = if paused {
         tr("Paused")
     } else if t.focus {
@@ -278,6 +282,8 @@ pub fn running(ui: &mut Ui, r: Rect) {
     ui.text(&countdown(left.ceil() as i64), rect(r.x + 41.0, r.cy() - 2.0, text_w + 1.0, 17.0), 15.0, 650, if paused { c.dim } else { c.text });
     let pause = rect(r.right() - 64.0, r.cy() - 13.0, 26.0, 26.0);
     let stop = rect(r.right() - 33.0, r.cy() - 13.0, 26.0, 26.0);
+    let mid = rect(ring.right() + 2.0, r.y + 3.0, (pause.x - ring.right() - 4.0).max(20.0), r.h - 6.0);
+    ui.spot(mid, tr("Open details"), 8.0, Act::Toggle(What::Home)).glow = None;
     if paused {
         ui.p.fill(pause, 13.0, c.accent);
         ui.p.stroke(pause, 13.0, 0.8, Color::WHITE.alpha(if c.dark { 0.18 } else { 0.25 }));
@@ -323,4 +329,170 @@ pub fn prompt(ui: &mut Ui, r: Rect, done: bool) {
     let side = rect(r.x + 16.0, r.y + 129.0, 140.0, 37.0);
     ui.button(side, None, if done { tr("Keep focusing") } else { tr("Another break") }, Kind::Normal, Act::StudyStart(done));
     glass(ui, rect(r.x + 165.0, r.y + 129.0, 151.0, 37.0), ink, g::PLAY, if done { tr("Start break") } else { tr("Back to study") }, Act::StudyStart(!done));
+}
+
+fn draw_liquid_wave(p: &smooth_compose::Painter, area: Rect, cx: f32, cy: f32, radius: f32, level: f32, phase: f32, boost: f32, slosh: f32, ink: Color, dark: bool) {
+    let level = level.clamp(0.04, 0.94);
+    let y0 = cy + radius * (1.0 - 2.0 * level);
+    let steps = 56usize;
+    let draw_layer = |amp: f32, freq: f32, layer_phase: f32, tilt: f32, col: Color| {
+        let mut poly = Vec::with_capacity((steps + 1) * 2);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let dx = -radius + 2.0 * radius * t;
+            let span = (radius * radius - dx * dx).max(0.0).sqrt();
+            let y_top = cy - span;
+            let y_bot = cy + span;
+            let wave = amp * (layer_phase + dx * freq).sin() + amp * 0.38 * (layer_phase * 1.45 - dx * freq * 1.75).cos() + dx * tilt;
+            let y_surf = (y0 + wave).clamp(y_top, y_bot);
+            poly.push((cx + dx - area.x, y_surf - area.y));
+        }
+        for i in (0..=steps).rev() {
+            let t = i as f32 / steps as f32;
+            let dx = -radius + 2.0 * radius * t;
+            let y_bot = cy + (radius * radius - dx * dx).max(0.0).sqrt();
+            poly.push((cx + dx - area.x, y_bot - area.y));
+        }
+        p.contours(&[poly], area, col);
+    };
+    let s = radius / 118.0;
+    let amp = (4.0 + 6.4 * boost) * s;
+    draw_layer(amp * 0.85, 0.036 / s.max(0.5), -phase * 0.82 + 1.4, -slosh * 0.55, ink.alpha(if dark { 0.14 } else { 0.10 }));
+    draw_layer(amp, 0.044 / s.max(0.5), phase, slosh, ink.alpha(if dark { 0.25 } else { 0.18 }));
+}
+
+fn format_delta(secs: i64) -> String {
+    let sign = if secs >= 0 { "+" } else { "-" };
+    let abs = secs.unsigned_abs();
+    if abs >= 60 && abs % 60 == 0 {
+        format!("{sign}{}m", abs / 60)
+    } else if abs >= 60 {
+        format!("{sign}{}:{:02}", abs / 60, abs % 60)
+    } else {
+        format!("{sign}{abs}s")
+    }
+}
+
+pub fn dial_sphere(ui: &mut Ui) {
+    let c = ui.c;
+    let a = ui.p.area();
+    let d = a.w.min(a.h);
+    let s = (d / 260.0).max(0.75);
+    let (cx, cy) = (a.cx(), a.cy());
+
+    let Some(t) = &ui.st.study.timer else {
+        ui.p.circle(cx, cy, d / 2.0 - 12.0 * s, c.accent.alpha(if c.dark { 0.10 } else { 0.07 }));
+        glass(ui, rect(cx - 26.0 * s, cy - 26.0 * s, 52.0 * s, 52.0 * s), c.accent, g::PLAY, tr("Start focus"), Act::Focus);
+        return;
+    };
+
+    let paused = t.paused.is_some();
+    let ink = if paused { c.dim } else { c.accent };
+    let left = t.left().as_secs_f32();
+    let real_progress = (left / t.total.max(1) as f32).clamp(0.0, 1.0);
+    let sp = &ui.st.study.sphere;
+    let progress = sp.shown_progress.unwrap_or(real_progress).clamp(0.0, 1.0);
+    let turning = sp.active_glow > 0.05 || (sp.delta_until.is_some_and(|until| Instant::now() < until) && sp.delta_secs != 0);
+
+    // Register outer rotary drag area first so child controls inside the sphere sit cleanly on top.
+    let dial_spot = ui.spot(a, tr("Watch dial"), d / 2.0, Act::StudySphere);
+    dial_spot.glow = None;
+    dial_spot.detail = tr("Drag the ring or scroll to adjust").into();
+
+    // Inner watch glass depth & dynamic sloshing liquid wave layer.
+    let r_well = d / 2.0 - 10.0 * s;
+    if ui.st.cfg.home.focus_dial_wave {
+        draw_liquid_wave(ui.p, a, cx, cy, r_well, progress, sp.wave_phase, sp.wave_boost, sp.wave_slosh, ink, c.dark);
+    }
+    ui.p.circle(cx, cy, r_well - 24.0 * s, if c.dark { Color::BLACK.alpha(0.16) } else { Color::WHITE.alpha(0.18) });
+    ui.p.arc(cx, cy, r_well, 1.2 * s, 0.0, 1.0, Color::WHITE.alpha(if c.dark { 0.16 } else { 0.45 }));
+
+    // 60 rotating bezel ticks with proximity bloom near the progress head during spins.
+    let r_outer = d / 2.0 - 12.0 * s;
+    let knob_theta = (progress * std::f32::consts::TAU + sp.angle_offset).rem_euclid(std::f32::consts::TAU);
+    let active_ticks = (progress * 60.0).round() as usize;
+    for i in 0..60 {
+        let major = i % 5 == 0;
+        let theta = ((i as f32 / 60.0) * std::f32::consts::TAU + sp.angle_offset).rem_euclid(std::f32::consts::TAU);
+        let dist = ((theta - knob_theta + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI).abs();
+        let bloom = sp.active_glow * (1.0 - (dist / 0.55).clamp(0.0, 1.0)).powi(2);
+        let len = (if major { 8.5 } else { 4.2 } + bloom * 4.5) * s;
+        let w = (if major { 2.0 } else { 1.15 } + bloom * 0.9) * s;
+        let (sin, cos) = theta.sin_cos();
+        let x1 = cx + (r_outer - len) * sin;
+        let y1 = cy - (r_outer - len) * cos;
+        let x2 = cx + r_outer * sin;
+        let y2 = cy - r_outer * cos;
+        let base_col = if i < active_ticks {
+            ink.alpha(if major { 0.90 } else { 0.48 })
+        } else {
+            c.dim.alpha(if major { 0.45 } else { 0.22 })
+        };
+        let col = if bloom > 0.01 { base_col.mix(Color::WHITE, bloom * 0.35) } else { base_col };
+        ui.p.line(x1, y1, x2, y2, w, col);
+    }
+
+    // Watch countdown progress arc & luminous bezel knob.
+    let r_arc = d / 2.0 - 29.0 * s;
+    ui.p.arc(cx, cy, r_arc, 4.8 * s, 0.0, 1.0, ink.alpha(if c.dark { 0.18 } else { 0.14 }));
+    ui.p.arc(cx, cy, r_arc, (5.0 + sp.active_glow * 1.4) * s, 0.0, progress.max(0.008), ink);
+    let (ks, kc) = knob_theta.sin_cos();
+    let (kx, ky) = (cx + r_arc * ks, cy - r_arc * kc);
+    ui.p.circle(kx, ky, (7.4 + sp.active_glow * 3.0) * s, ink.alpha(0.28 + sp.active_glow * 0.14));
+    ui.p.circle(kx, ky, (4.6 + sp.active_glow * 1.1) * s, ink);
+    ui.p.circle(kx, ky, 2.0 * s, Color::WHITE.alpha(0.95));
+
+    // Real-time sweeping second indicator inside the progress track.
+    let sec_phase = ((60.0 - (left % 60.0)) % 60.0) / 60.0;
+    let sec_theta = sec_phase * std::f32::consts::TAU;
+    let (ss, sc) = sec_theta.sin_cos();
+    let r_sec = r_arc - 9.0 * s;
+    ui.p.line(cx + (r_sec - 4.5 * s) * ss, cy - (r_sec - 4.5 * s) * sc, cx + (r_sec + 1.5 * s) * ss, cy - (r_sec + 1.5 * s) * sc, 1.6 * s, ink.alpha(if paused { 0.35 } else { 0.90 }));
+    ui.p.circle(cx + r_sec * ss, cy - r_sec * sc, 2.4 * s, ink.alpha(if paused { 0.40 } else { 0.95 }));
+
+    // Minimal phase icon cleanly positioned at the top center well.
+    ui.p.icon(if t.focus { g::FOCUS } else { g::CLOCK }, rect(cx - 12.0 * s, cy - 58.0 * s, 24.0 * s, 24.0 * s), 16.0 * s, ink.alpha(0.9));
+
+    // Large center bold numbers: reflect current & newly rotated duration immediately without clutter.
+    let num_size = (40.0 + sp.active_glow * 4.5) * s;
+    let num_col = if paused {
+        c.dim
+    } else if turning {
+        c.text.mix(ink, 0.32 * sp.active_glow.max(0.45))
+    } else {
+        c.text
+    };
+    ui.center(&countdown(left.ceil() as i64), rect(cx - 92.0 * s, cy - 28.0 * s, 184.0 * s, 50.0 * s), num_size, 800, num_col);
+
+    // Subtle bold numeric adjustment indicator only while spinning/nudging or paused.
+    let show_delta = sp.delta_until.is_some_and(|until| Instant::now() < until) && sp.delta_secs != 0;
+    if show_delta {
+        ui.center(&format_delta(sp.delta_secs), rect(cx - 56.0 * s, cy + 16.0 * s, 112.0 * s, 18.0 * s), 13.0 * s, 800, ink);
+    } else if paused {
+        ui.center(tr("Paused"), rect(cx - 56.0 * s, cy + 16.0 * s, 112.0 * s, 18.0 * s), 11.5 * s, 600, c.dim);
+    }
+
+    // Lower curved action cluster: -step, Pause/Resume, +step, and Details link.
+    let minus_r = rect(cx - 42.0 * s - 14.0 * s, cy + 48.0 * s - 14.0 * s, 28.0 * s, 28.0 * s);
+    let plus_r = rect(cx + 42.0 * s - 14.0 * s, cy + 48.0 * s - 14.0 * s, 28.0 * s, 28.0 * s);
+    for (btn, sign) in [(minus_r, -1i64), (plus_r, 1i64)] {
+        ui.p.fill(btn, btn.w / 2.0, if c.dark { Color::WHITE.alpha(0.09) } else { Color::BLACK.alpha(0.05) });
+        ui.p.stroke(btn, btn.w / 2.0, 0.8, c.line);
+        if sign < 0 {
+            ui.p.fill(btn.center(9.0 * s, 1.8 * s), 0.9 * s, c.text);
+        } else {
+            ui.p.icon(g::ADD, btn, 12.0 * s, c.text);
+        }
+        let step_secs = ui.st.cfg.home.focus_dial_step.clamp(15, 300);
+        let tip = format!("{}{}", if sign < 0 { "-" } else { "+" }, if step_secs >= 60 { format!("{} {}", step_secs / 60, tr("min")) } else { format!("{step_secs}s") });
+        ui.spot(btn, &tip, btn.w / 2.0, Act::StudyDialNudge(sign));
+    }
+
+    let pause_r = rect(cx - 17.0 * s, cy + 51.0 * s - 17.0 * s, 34.0 * s, 34.0 * s);
+    glass(ui, pause_r, ink, if paused { g::PLAY } else { g::PAUSE }, if paused { tr("Resume") } else { tr("Pause") }, Act::StudyPause);
+
+    let details_r = rect(cx - 32.0 * s, cy + 75.0 * s, 64.0 * s, 18.0 * s);
+    ui.p.fill(details_r, details_r.h / 2.0, if c.dark { Color::WHITE.alpha(0.06) } else { Color::BLACK.alpha(0.04) });
+    ui.center(tr("Details"), details_r, 10.0 * s, 600, c.dim);
+    ui.spot(details_r, tr("Open details"), details_r.h / 2.0, Act::Toggle(What::Home));
 }

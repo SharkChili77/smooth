@@ -1237,14 +1237,16 @@ impl Surface {
         let to = self.shape(cx, r);
         self.glass.peel_in(from, to, cx.motion.peel(), cx.motion.content_in())?;
         if !cx.motion.reduced {
-            let (ax, ay) = self.glass.anchor();
+            let sphere = matches!(self.what, What::StudyDial);
+            let (ax, ay) = if sphere { (0.5, 0.5) } else { self.glass.anchor() };
+            let start_scale = if sphere { 0.74 } else { 0.90 };
             let into = cx.motion.content_in();
-            let delay = into.mul_f32(0.18);
+            let delay = into.mul_f32(if sphere { 0.12 } else { 0.18 });
             let pop = cx.motion.pop();
             for v in [&self.page.root, &self.page.above] {
                 fade(v, Some(0.0), 1.0, into, delay)?;
                 v.SetCenterPoint(Vector3 { X: self.page.size.w * ax, Y: self.page.size.h * ay, Z: 0.0 })?;
-                scale(v, Some(0.90), 1.0, pop, Duration::ZERO)?;
+                scale(v, Some(start_scale), 1.0, pop, Duration::ZERO)?;
             }
         }
         Ok(())
@@ -1255,13 +1257,15 @@ impl Surface {
         let time = cx.motion.popover().mul_f32(1.2);
         self.glass.peel_out(to, cx.motion.retract_peel(), time)?;
         if !time.is_zero() {
-            let (ax, ay) = self.glass.anchor();
+            let sphere = matches!(self.what, What::StudyDial);
+            let (ax, ay) = if sphere { (0.5, 0.5) } else { self.glass.anchor() };
+            let end_scale = if sphere { 0.70 } else { 0.88 };
             let out = cx.motion.content_out();
             let retract = cx.motion.retreat();
             for v in [&self.page.root, &self.page.above] {
                 fade(v, None, 0.0, out, Duration::ZERO)?;
                 v.SetCenterPoint(Vector3 { X: self.page.size.w * ax, Y: self.page.size.h * ay, Z: 0.0 })?;
-                scale(v, None, 0.88, retract, Duration::ZERO)?;
+                scale(v, None, end_scale, retract, Duration::ZERO)?;
             }
         }
         Ok(())

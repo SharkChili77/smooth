@@ -139,7 +139,7 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = ((floats(&self.st, &w) || matches!(w, What::Widget(smooth_core::config::Island::Apps))) && at.from.w > 1.0 && at.from.h > 1.0).then_some(at.from);
+                    let from = ((floats(&self.st, &w) || matches!(w, What::Widget(smooth_core::config::Island::Apps) | What::StudyDial)) && at.slot != Slot::Pop && at.from.w > 1.0 && at.from.h > 1.0).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -342,6 +342,8 @@ impl App {
             Act::StudyStart(false) => self.start_study(false),
             Act::StudyStop => self.stop_study(),
             Act::StudyPause => self.pause_study(),
+            Act::StudySphere => {}
+            Act::StudyDialNudge(steps) => self.sphere_step(steps),
             Act::Picker(open) => self.picker(open),
             Act::Dial(drum, compact) => {
                 if compact {

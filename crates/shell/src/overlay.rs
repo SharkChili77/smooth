@@ -1955,6 +1955,12 @@ fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>,
 
 fn seed_rect(from: Rect, r: Rect, ctx: Ctx, bottom: bool) -> Rect {
     if from.w > 1.0 && from.h > 1.0 {
+        if (r.w - r.h).abs() < 2.0 && (from.w - from.h).abs() < 4.0 {
+            let s = from.w.max(from.h).max(34.0).min(r.w.min(r.h));
+            let sx = (from.cx() - s / 2.0).clamp(8.0, (ctx.w - s - 8.0).max(8.0));
+            let sy = (from.cy() - s / 2.0).clamp(8.0, (ctx.h - s - 8.0).max(8.0));
+            return rect(sx, sy, s, s);
+        }
         let sw = from.w.max(38.0).min(r.w);
         let sh = from.h.max(36.0).min(r.h);
         let sx = (from.cx() - sw / 2.0).clamp(8.0, (ctx.w - sw - 8.0).max(8.0));

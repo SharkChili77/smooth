@@ -504,6 +504,16 @@ impl<'a> Painter<'a> {
         self.arc(x, y, radius, width, 0.0, 1.0, track);
         self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
     }
+    /// A line with rounded end-caps between two points.
+    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, col: Color) {
+        if col.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        let (x1, x2) = (self.at_x(x1), self.at_x(x2));
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawLine(v2(x1, y1), v2(x2, y2), &b, width, &self.gfx.shared.round) }
+        }
+    }
     /// A smooth line through `values` (0..=1, in the order one reads), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
         if values.len() < 2 {

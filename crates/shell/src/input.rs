@@ -47,6 +47,7 @@ pub enum Grab {
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Dial(crate::focus::Drum, i64, bool),
+    StudyDial,
     Text(Field, Slot),
     /// A list by the mark at its edge, and how far down the mark.
     Scroll(Slot, f32),
@@ -271,6 +272,7 @@ impl App {
                 }
             }
             Grab::Dial(work, ..) => self.drag_dial(*work, y),
+            Grab::StudyDial => self.sphere_drag(x, y),
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
@@ -765,7 +767,7 @@ impl App {
         if slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) && wins::foreground() != h {
             self.keep_open(h);
         }
-        if matches!(spot.act, Act::Dial(..)) && button == Button::Left && (self.soft || wins::foreground()!=h) {
+        if matches!(spot.act, Act::Dial(..) | Act::StudySphere) && button == Button::Left && (self.soft || wins::foreground()!=h) {
             self.keep_open(h);
         }
         win::capture(Some(h));
@@ -776,6 +778,10 @@ impl App {
                 let start = crate::focus::minutes(&self.st, drum.work()) as f32;
                 self.st.study.drag = Some(crate::focus::Drag { y, start, pitch, last: y, when: Instant::now(), speed: 0.0, moved: false });
                 Grab::Dial(*drum, row, *compact)
+            }
+            (Act::StudySphere, Button::Left) => {
+                self.sphere_begin(r.cx(), r.cy(), x, y);
+                Grab::StudyDial
             }
             (Act::Slide(s), Button::Left) => {
                 let thick = spot.r.h > 26.0;
@@ -889,6 +895,7 @@ impl App {
                 self.feel(n, slot, place, None);
             }
             Grab::Dial(drum, row, small) => self.release_dial(drum, row, small),
+            Grab::StudyDial => self.sphere_end(),
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Start { win, .. } => {
@@ -950,6 +957,7 @@ impl App {
                 self.st.study.drag = None;
                 self.settle_dial();
             }
+            Grab::StudyDial => self.sphere_end(),
             Grab::Tray => self.drop_tray(true),
             Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
         }
@@ -1012,6 +1020,7 @@ impl App {
             Slide::LightShadow => self.set(|c| c.bar.light_shadow_percent = (100.0 * v).round() as u8),
             Slide::Reflection => self.set(|c| c.look.reflection_percent = (100.0 * v).round() as u8),
             Slide::Preset(i) => self.set(|c| c.home.focus_presets[*i] = (240.0 * v).round().max(1.0) as i64),
+            Slide::FocusDialSize => self.set(|c| c.home.focus_dial_size = (smooth_core::config::Home::DIAL_MIN + (smooth_core::config::Home::DIAL_MAX - smooth_core::config::Home::DIAL_MIN) * v).round() as i64),
             Slide::Clarity => self.set(|c| c.look.clarity_percent = (100.0 * v).round() as u8),
             Slide::LiquidClarity => self.set(|c| c.look.liquid_clarity_percent = (100.0 * v).round() as u8),
             Slide::Refraction => self.set(|c| c.look.refraction_percent = (100.0 * v).round() as u8),
@@ -1168,6 +1177,12 @@ impl App {
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
         if !self.modal_allows(slot) {
+            return;
+        }
+        if matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::StudyDial)) {
+            if self.st.study.sphere.drag.is_none() {
+                self.sphere_turn(turn.delta);
+            }
             return;
         }
         if let Some((spot, _)) = place.and_then(|p| self.screens[n].spot(slot, p)) {

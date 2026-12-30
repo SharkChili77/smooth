@@ -41,7 +41,9 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     /// None at all, if nobody wants one.
     shadow: Option<CompositionNineGridBrush>,
+    circle_shadow: Option<CompositionSurfaceBrush>,
     bezel: CompositionNineGridBrush,
+    circle_bezel: CompositionSurfaceBrush,
     shadow_reach: f32,
     /// How far it falls, and which way.
     shadow_drop: (f32, f32),
@@ -63,7 +65,17 @@ impl GlassStyle {
             nine.SetSource(layer.brush())?;
             Ok(nine)
         };
+        let make_circle_shadow = || -> Result<CompositionSurfaceBrush> {
+            let n = 192u32;
+            let px = circle_shadow_pixels(n, strength);
+            let layer = gfx.layer()?;
+            layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+            layer.stretch()?;
+            layer.brush().SetStretch(CompositionStretch::Fill)?;
+            Ok(layer.brush().clone())
+        };
         let shadow = if strength > 0.0 { Some(make()?) } else { None };
+        let circle_shadow = if strength > 0.0 { Some(make_circle_shadow()?) } else { None };
         let bezel_inset = (18.0 * scale).round().max(12.0);
         let bn = (bezel_inset * 2.0) as u32 + 4;
         let bpx = bezel_pixels(bn, scale, bezel_inset - 1.0);
@@ -73,8 +85,15 @@ impl GlassStyle {
         let bezel = gfx.compositor.CreateNineGridBrush()?;
         bezel.SetInsets(bezel_inset)?;
         bezel.SetSource(blayer.brush())?;
+        let cn = 192u32;
+        let cpx = circle_bezel_pixels(cn, scale);
+        let clayer = gfx.layer()?;
+        clayer.paint(cn as f32, cn as f32, 1.0, |p| p.raw(cn, cn, &cpx))?;
+        clayer.stretch()?;
+        clayer.brush().SetStretch(CompositionStretch::Fill)?;
+        let circle_bezel = clayer.brush().clone();
         let drop = (reach * 0.18).round();
-        Ok(GlassStyle { backdrop, shadow, bezel, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
+        Ok(GlassStyle { backdrop, shadow, circle_shadow, bezel, circle_bezel, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
     }
 }
 
@@ -113,6 +132,63 @@ fn bezel_pixels(n: u32, scale: f32, corner: f32) -> Vec<u8> {
                 (r * total_a * factor).round() as u8,
                 (total_a * 255.0).round() as u8,
             ]);
+        }
+    }
+    out
+}
+
+fn circle_bezel_pixels(n: u32, scale: f32) -> Vec<u8> {
+    let half = n as f32 / 2.0;
+    let s = scale.max(1.0);
+    // Map normalized texture onto an ideal ~260*scale sphere so edge optics wrap smoothly all 360 degrees.
+    let virtual_radius = 130.0 * s;
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
+            let dist = dx.hypot(dy);
+            let d = (half - dist) / half * virtual_radius;
+            if d <= 0.0 || d >= 14.0 * s {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let top_left = (-dx - dy) / (dist.max(1.0) * 1.414);
+            let specular = (0.72 + 0.28 * top_left).clamp(0.35, 1.15);
+            let lip = (-((d - 0.6 * s) / (0.9 * s)).powi(2)).exp() * 0.26 * specular;
+            let groove = (-((d - 2.6 * s) / (1.1 * s)).powi(2)).exp() * 0.42;
+            let halo_t = ((d - 3.6 * s) / (9.8 * s)).clamp(0.0, 1.0);
+            let halo_rise = ((d - 2.8 * s) / (2.0 * s)).clamp(0.0, 1.0);
+            let halo = halo_rise * (1.0 - halo_t).powf(2.1) * 0.21;
+            let light_a = (lip + halo).clamp(0.0, 1.0);
+            let total_a = (light_a + groove * (1.0 - light_a)).clamp(0.0, 1.0);
+            let r = (224.0 * halo + 255.0 * lip).min(255.0);
+            let g = (238.0 * halo + 255.0 * lip).min(255.0);
+            let b = (255.0 * (halo + lip)).min(255.0);
+            let factor = if total_a > 0.001 { light_a / total_a } else { 0.0 };
+            out.extend_from_slice(&[
+                (b * total_a * factor).round() as u8,
+                (g * total_a * factor).round() as u8,
+                (r * total_a * factor).round() as u8,
+                (total_a * 255.0).round() as u8,
+            ]);
+        }
+    }
+    out
+}
+
+fn circle_shadow_pixels(n: u32, strength: f32) -> Vec<u8> {
+    let half = n as f32 / 2.0;
+    // Matches (D + 2*reach) where circle edge sits near r = 0.793 * half for D = 260, reach = 34.
+    let edge = half * 0.793;
+    let reach = half - edge;
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let d = (x as f32 + 0.5 - half).hypot(y as f32 + 0.5 - half) - edge;
+            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
+            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+            out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
         }
     }
     out
@@ -163,12 +239,17 @@ pub struct Glass {
     tint_stops: Vec<CompositionColorGradientStop>,
     bezel: SpriteVisual,
     bezel_opacity: Cell<f32>,
+    rect_bezel: RefCell<Option<CompositionBrush>>,
+    circle_bezel: RefCell<Option<CompositionBrush>>,
     meniscus: SpriteVisual,
     meniscus_opacity: Cell<f32>,
     /// Hardly a trace of white, and only while the glass is drawn anew.
     veil: SpriteVisual,
     shadow: SpriteVisual,
     shadow_opacity: Cell<f32>,
+    rect_shadow: RefCell<Option<CompositionBrush>>,
+    circle_shadow: RefCell<Option<CompositionBrush>>,
+    is_circle: Cell<bool>,
     white: SpriteVisual,
     white_opacity: Cell<f32>,
     glass_mix: Cell<(f32, f32)>,
@@ -309,11 +390,16 @@ impl Glass {
             tint_stops,
             bezel,
             bezel_opacity: Cell::new(0.0),
+            rect_bezel: RefCell::new(None),
+            circle_bezel: RefCell::new(None),
             meniscus,
             meniscus_opacity: Cell::new(0.0),
             veil,
             shadow,
             shadow_opacity: Cell::new(1.0),
+            rect_shadow: RefCell::new(None),
+            circle_shadow: RefCell::new(None),
+            is_circle: Cell::new(false),
             white,
             white_opacity: Cell::new(0.0),
             glass_mix: Cell::new((1.0, 1.0)),
@@ -400,7 +486,11 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
 
-        self.bezel.SetBrush(&s.bezel)?;
+        *self.rect_bezel.borrow_mut() = s.bezel.cast::<CompositionBrush>().ok();
+        *self.circle_bezel.borrow_mut() = s.circle_bezel.cast::<CompositionBrush>().ok();
+        *self.rect_shadow.borrow_mut() = s.shadow.as_ref().and_then(|b| b.cast::<CompositionBrush>().ok());
+        *self.circle_shadow.borrow_mut() = s.circle_shadow.as_ref().and_then(|b| b.cast::<CompositionBrush>().ok());
+        self.sync_shape_brushes()?;
         let liquid = p.dark && p.edge.is_none();
         if liquid {
             self.rim_brush.SetStartPoint(Vector2 { X: 0.08, Y: 0.0 })?;
@@ -427,8 +517,10 @@ impl Glass {
             fade(&self.meniscus, None, shown, time, Duration::ZERO)?;
         }
 
-        let Some(shadow) = &s.shadow else { return self.shadow.SetBrush(None::<&CompositionBrush>) };
-        self.shadow.SetBrush(shadow)?;
+        let has_shadow = self.rect_shadow.borrow().is_some();
+        if !has_shadow {
+            return self.shadow.SetBrush(None::<&CompositionBrush>);
+        }
         let (r, (dx, dy)) = (s.shadow_reach, s.shadow_drop);
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {}, g.py - g.h * g.ay - {}, 0)", r - dx, r - dy)))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
@@ -629,8 +721,28 @@ impl Glass {
         self.move_to(shape, None)
     }
 
+    fn sync_shape_brushes(&self) -> Result<()> {
+        let circle = self.is_circle.get();
+        if let Some(b) = if circle { self.circle_bezel.borrow().clone() } else { self.rect_bezel.borrow().clone() } {
+            self.bezel.SetBrush(&b)?;
+        }
+        if let Some(s) = if circle { self.circle_shadow.borrow().clone() } else { self.rect_shadow.borrow().clone() } {
+            self.shadow.SetBrush(&s)?;
+        }
+        Ok(())
+    }
+
+    fn note_circle(&self, s: Shape) {
+        let circle = s.rect.w > 90.0 && (s.rect.w - s.rect.h).abs() < 2.0 && s.radius >= s.rect.w * 0.45;
+        if circle != self.is_circle.get() {
+            self.is_circle.set(circle);
+            let _ = self.sync_shape_brushes();
+        }
+    }
+
     /// Head for a shape. `None` jumps there.
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
+        self.note_circle(s);
         let now = Instant::now();
         let target = self.numbers(s);
         let mut vals = self.values.borrow_mut();
@@ -787,6 +899,7 @@ impl Glass {
             return self.show();
         }
         self.move_to(from, None)?;
+        self.note_circle(to);
         self.visible.set(true);
         self.fade_until.set(None);
         self.root.SetIsVisible(true)?;

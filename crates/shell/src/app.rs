@@ -3333,6 +3333,7 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
+            What::StudyDial => self.open_sphere(),
             What::Home | What::Calendar => {
                 // Without the music card there would be no button to leave them.
                 if !self.st.cfg.home.media && self.st.tab == Tab::Lyrics {
