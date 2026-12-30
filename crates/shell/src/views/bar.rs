@@ -7,7 +7,7 @@ use smooth_core::agents::{Maker, Phase};
 use smooth_core::bluetooth::{rings, DeviceKind};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Ai, AtRest, Bar, Count, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
-use smooth_core::date::{countdown, minutes, Date};
+use smooth_core::date::{countdown, minutes, Date, DAY};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{comma, pair, plural, span, tr};
 use smooth_core::stash::StashKind;
@@ -16,6 +16,7 @@ use smooth_core::{rect, Rect};
 use smooth_platform::media::Cmd;
 use smooth_platform::stats::{Disk, Gpu};
 use smooth_platform::tray::Pace;
+use std::sync::OnceLock;
 
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
@@ -163,24 +164,35 @@ pub fn draw(ui: &mut Ui, i: Island) {
 }
 
 /// The meters, which need no new picture while what they say stays the same.
-pub fn meters(st: &State) -> [(u32, String); 5] {
+pub fn meters(st: &State) -> [(u32, String); 6] {
     use super::topic::*;
-    [(MEMORY, Island::Memory), (CPU, Island::Cpu), (GPU, Island::Gpu), (DISKS, Island::Disk), (TRAFFIC, Island::Network)].map(|(t, i)| (t, detail(st, i, 0)))
+    [
+        (MEMORY, Island::Memory),
+        (CPU, Island::Cpu),
+        (GPU, Island::Gpu),
+        (DISKS, Island::Disk),
+        (TRAFFIC, Island::Network),
+        (CPU | MEMORY | DISKS, Island::System),
+    ]
+    .map(|(t, i)| (t, detail(st, i, 0)))
 }
 /// Those with a curve. It moves on even then.
 pub fn curves(st: &State) -> u32 {
     use super::topic::*;
     match st.cfg.bar.meters {
         _ if st.cfg.bar.edge.upright() => 0,
-        Meters::Full if gpu(st).1 == GpuShows::Load => CPU | GPU,
-        Meters::Full => CPU,
+        Meters::Full => {
+            let gpu_curve = if gpu(st).1 == GpuShows::Load { GPU } else { 0 };
+            let sys_curve = if st.cfg.bar.system_curve { CPU } else { 0 };
+            CPU | gpu_curve | sys_curve
+        }
         _ => 0,
     }
 }
 /// The letter of all drives together.
 const ALL: char = '*';
 /// What the disk island is about. Several drives are as busy as the busiest.
-fn disk(st: &State) -> Option<Disk> {
+pub fn disk(st: &State) -> Option<Disk> {
     let mut all = st.cfg.bar.drives(&st.stats.disks, |d| d.letter).iter().cloned();
     let one = all.next()?;
     Some(all.fold(one, |a, d| Disk { letter: ALL, free: a.free + d.free, total: a.total + d.total, busy: a.busy.max(d.busy), ..a }))
@@ -216,6 +228,11 @@ fn detail(st: &State, i: Island, monitor: isize) -> String {
                     DiskShows::Activity => tr("{} active").replace("{}", &percent(d.busy)),
                 }
         }),
+        Island::System => [detail(st, Island::Cpu, monitor), detail(st, Island::Memory, monitor), detail(st, Island::Disk, monitor)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
         Island::Network => format!("{} {}{}{} {}", tr("Download"), speed(&st.cfg.bar, s.down), comma(), tr("Upload"), speed(&st.cfg.bar, s.up)),
         Island::Ai => {
             let all: Vec<_> = on_bar(st)
@@ -263,7 +280,7 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
-        Island::Status | Island::Apps | Island::Tray | Island::Desktops => None,
+        Island::Status | Island::System | Island::Apps | Island::Tray | Island::Desktops => None,
     }
 }
 
@@ -622,6 +639,378 @@ fn busy(f: &mut Flow, form: Meters, glyph: char, load: Option<f32>, lately: &std
     f.add(52.0, |ui, r| curve(ui, rect(r.x, 11.0, r.w, r.h - 22.0), lately, 30, 1.6));
 }
 
+fn system_seg<'a, 'p>(
+    f: &mut Flow<'_, 'a, 'p>,
+    tab: u8,
+    label: &str,
+    det: String,
+    form: Meters,
+    draw: impl FnOnce(&mut Flow<'_, 'a, 'p>),
+) {
+    let from = f.x;
+    let pad = if f.down { 5.0 } else if form == Meters::Number { 6.0 } else { 7.0 };
+    f.gap(pad);
+    draw(f);
+    f.gap(pad);
+    let r = f.since(from, if f.down { 3.5 } else { 3.0 });
+    if let Some(ui) = &mut f.ui {
+        let sp = ui.spot(r, label, 15.0, Act::SystemTab(tab));
+        sp.alt = Act::Open(What::Menu(Menu::Bar));
+        sp.tip = Some(if det.is_empty() { label.into() } else { format!("{label} · {det}") });
+        sp.detail = det;
+    }
+}
+
+fn system_capsule(f: &mut Flow, st: &State, form: Meters) {
+    let c = f.c;
+    let s = &st.stats;
+    let cpu_v = s.cpu.clamp(0.0, 1.0);
+    let mem_v = part(s.mem_used, s.mem_total);
+    let d = disk(st).unwrap_or_default();
+    let disk_used = if d.total > 0 { 1.0 - part(d.free, d.total) } else { 0.0 };
+    let (disk_v, disk_top, disk_sub) = match st.cfg.bar.disk {
+        DiskShows::Activity => (d.busy, percent(d.busy), tr("Disk")),
+        DiskShows::Free => (disk_used, bytes(d.free), tr("free")),
+    };
+    let cpu_text = percent(cpu_v);
+    let mem_text = percent(mem_v);
+    const GB: u64 = 1 << 30;
+    let mem_used_text = bytes(s.mem_used);
+    let mem_like = bytes(s.mem_total / GB * GB + GB * 4 / 5);
+
+    let cpu_detail = percent(cpu_v);
+    let mem_detail = detail(st, Island::Memory, 0);
+    let disk_detail = detail(st, Island::Disk, 0);
+
+    if f.down {
+        let ring_row = |f: &mut Flow, v: f32, glyph: char, text: &str| {
+            f.add(22.0, |ui, r| {
+                ui.p.ring(r.cx(), r.cy(), 10.0, 2.2, v, load_color(&c, v), c.track);
+                sign(ui, glyph, r, 9.5, c.dim);
+            });
+            f.step(2.0);
+            f.text(text, 10.5, 600, if v > 0.8 { load_color(&c, v) } else { c.text });
+        };
+        system_seg(f, 0, tr("Processor"), cpu_detail, form, |f| ring_row(f, cpu_v, g::CPU, &cpu_text));
+        f.add(1.0, |ui, r| ui.p.fill(rect(r.x + 10.0, r.y, r.w - 20.0, 1.0), 0.5, c.line));
+        system_seg(f, 1, tr("Memory"), mem_detail, form, |f| ring_row(f, mem_v, g::MEMORY, &mem_text));
+        f.add(1.0, |ui, r| ui.p.fill(rect(r.x + 10.0, r.y, r.w - 20.0, 1.0), 0.5, c.line));
+        system_seg(f, 2, tr("Disks"), disk_detail, form, |f| ring_row(f, disk_v, g::DISK, &disk_top));
+        return;
+    }
+
+    let hairline = |f: &mut Flow| {
+        f.add(1.0, |ui, r| ui.p.fill(rect(r.x, r.cy() - 8.0, 1.0, 16.0), 0.5, c.line));
+    };
+
+    if form == Meters::Number {
+        let val = |f: &mut Flow, v: f32, text: &str, like: &str| {
+            let w = f.wide(text, 12.5, 650).max(f.wide(like, 12.5, 650)).ceil() + 1.0;
+            f.add(w, |ui, r| ui.center(text, r, 12.5, 650, if v > 0.8 { load_color(&c, v) } else { c.text }));
+        };
+        system_seg(f, 0, tr("Processor"), cpu_detail, form, |f| val(f, cpu_v, &cpu_text, &percent(1.0)));
+        f.add(4.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 1.5, c.faint));
+        system_seg(f, 1, tr("Memory"), mem_detail, form, |f| val(f, mem_v, &mem_text, &percent(1.0)));
+        f.add(4.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 1.5, c.faint));
+        system_seg(f, 2, tr("Disks"), disk_detail, form, |f| val(f, disk_v, &disk_top, &disk_top));
+        return;
+    }
+
+    let mini_ring = |f: &mut Flow, v: f32, glyph: char| {
+        f.add(22.0, |ui, r| {
+            let col = load_color(&c, v);
+            ui.p.ring(r.cx(), r.cy(), 10.0, 2.2, v, col, load_track(&c, v));
+            sign(ui, glyph, r, 9.5, if v > 0.8 { col } else { c.dim });
+        });
+    };
+
+    if form == Meters::Compact {
+        let compact_seg = |f: &mut Flow, v: f32, glyph: char, text: &str, like: &str| {
+            mini_ring(f, v, glyph);
+            f.step(4.5);
+            f.sized(text, like, 12.5, 600, if v > 0.8 { load_color(&c, v) } else { c.text });
+        };
+        system_seg(f, 0, tr("Processor"), cpu_detail, form, |f| compact_seg(f, cpu_v, g::CPU, &cpu_text, &percent(1.0)));
+        hairline(f);
+        system_seg(f, 1, tr("Memory"), mem_detail, form, |f| compact_seg(f, mem_v, g::MEMORY, &mem_text, &percent(1.0)));
+        hairline(f);
+        system_seg(f, 2, tr("Disks"), disk_detail, form, |f| compact_seg(f, disk_v, g::DISK, &disk_top, &disk_top));
+        return;
+    }
+
+    // Meters::Full: crisp 2-row telemetry stack + optional CPU live sparkline.
+    system_seg(f, 0, tr("Processor"), cpu_detail, form, |f| {
+        mini_ring(f, cpu_v, g::CPU);
+        f.step(5.0);
+        let w = f.wide(tr("CPU"), 9.5, 550).max(f.wide(&percent(1.0), 12.5, 650)).ceil() + 1.0;
+        let col = if cpu_v > 0.8 { load_color(&c, cpu_v) } else { c.text };
+        f.add(w, |ui, r| {
+            ui.text(tr("CPU"), rect(r.x, r.cy() - 12.5, r.w, 11.0), 9.5, 550, c.dim);
+            ui.text(&cpu_text, rect(r.x, r.cy() - 1.5, r.w, 15.0), 12.5, 650, col);
+        });
+        if st.cfg.bar.system_curve {
+            f.step(5.0);
+            f.add(26.0, |ui, r| curve(ui, rect(r.x, r.cy() - 7.5, r.w, 15.0), &st.cpu, 24, 1.45));
+        }
+    });
+    hairline(f);
+    system_seg(f, 1, tr("Memory"), mem_detail, form, |f| {
+        mini_ring(f, mem_v, g::MEMORY);
+        f.step(5.0);
+        let w = f.wide(&percent(1.0), 12.5, 650).max(f.wide(&mem_used_text, 10.0, 500)).max(f.wide(&mem_like, 10.0, 500)).ceil() + 1.0;
+        let col = if mem_v > 0.8 { load_color(&c, mem_v) } else { c.text };
+        f.add(w, |ui, r| {
+            ui.text(&mem_text, rect(r.x, r.cy() - 12.5, r.w, 15.0), 12.5, 650, col);
+            ui.text(&mem_used_text, rect(r.x, r.cy() + 1.5, r.w, 11.5), 10.0, 500, c.dim);
+        });
+    });
+    hairline(f);
+    system_seg(f, 2, tr("Disks"), disk_detail, form, |f| {
+        mini_ring(f, disk_v, g::DISK);
+        f.step(5.0);
+        let w = f.wide(&disk_top, 12.5, 650).max(f.wide(disk_sub, 10.0, 500)).ceil() + 1.0;
+        let col = if disk_v > 0.88 { load_color(&c, disk_v) } else { c.text };
+        f.add(w, |ui, r| {
+            ui.text(&disk_top, rect(r.x, r.cy() - 12.5, r.w, 15.0), 12.5, 650, col);
+            ui.text(disk_sub, rect(r.x, r.cy() + 1.5, r.w, 11.5), 10.0, 500, c.dim);
+        });
+    });
+}
+
+fn codex_package_dir(st: &State) -> Option<std::path::PathBuf> {
+    if let Some(a) = st.apps.iter().find(|a| a.id.to_ascii_lowercase().starts_with("openai.codex_") && !a.place.is_empty()) {
+        return Some(std::path::PathBuf::from(&a.place));
+    }
+    let from_exe = |exe: &str| {
+        let low = exe.to_ascii_lowercase();
+        (low.contains("openai.codex_") && low.ends_with(r"\codex.exe")).then_some(())?;
+        Some(std::path::Path::new(exe).parent()?.parent()?.parent()?.to_path_buf())
+    };
+    st.wins.iter().find_map(|w| from_exe(&w.exe)).or_else(|| st.top.iter().find_map(|p| from_exe(&p.exe)))
+}
+
+fn codex_asset(st: &State) -> Option<String> {
+    let pkg = codex_package_dir(st)?;
+    let candidates = if st.pal.dark {
+        [
+            r"assets\Square44x44Logo.targetsize-64_altform-unplated.png",
+            r"assets\Square44x44Logo.targetsize-48_altform-unplated.png",
+            r"app\resources\codex.exe",
+        ]
+    } else {
+        [
+            r"assets\Square44x44Logo.targetsize-64_altform-lightunplated.png",
+            r"assets\Square44x44Logo.targetsize-48_altform-lightunplated.png",
+            r"app\resources\codex.exe",
+        ]
+    };
+    candidates.into_iter().map(|r| pkg.join(r)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+fn antigravity_exe() -> Option<&'static str> {
+    static EXE: OnceLock<Option<String>> = OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| std::path::PathBuf::from(d).join(r"Programs\antigravity\Antigravity.exe"))
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .as_deref()
+}
+
+/// Resolves the native desktop app/icon key for an AI service, avoiding unrelated lookalikes like `Codex++`.
+pub fn service_app(st: &State, maker: &str) -> Option<String> {
+    if maker.eq_ignore_ascii_case("Codex") {
+        if let Some(path) = codex_asset(st) {
+            return Some(path);
+        }
+        return st
+            .wins
+            .iter()
+            .find(|w| w.exe.to_ascii_lowercase().ends_with(r"\codex.exe"))
+            .map(|w| w.exe.clone())
+            .or_else(|| st.top.iter().find(|p| p.exe.to_ascii_lowercase().ends_with(r"\codex.exe")).map(|p| p.exe.clone()))
+            .or_else(|| st.apps.iter().find(|a| a.id.to_ascii_lowercase().starts_with("openai.codex_") || a.name.eq_ignore_ascii_case("Codex")).map(|a| a.id.clone()));
+    }
+    if maker.eq_ignore_ascii_case("Antigravity") {
+        return st
+            .apps
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("Antigravity") || a.id.eq_ignore_ascii_case("electron.app.Antigravity"))
+            .map(|a| a.id.clone())
+            .or_else(|| st.wins.iter().find(|w| w.exe.to_ascii_lowercase().ends_with(r"\antigravity.exe")).map(|w| w.exe.clone()))
+            .or_else(|| antigravity_exe().map(str::to_owned));
+    }
+    st.apps
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(maker))
+        .or_else(|| st.apps.iter().find(|a| a.name.starts_with(maker) && !a.name.contains("++")))
+        .map(|a| a.id.clone())
+}
+
+fn ai_tag(w: &Window) -> &'static str {
+    if w.length > 0 && w.length <= 6 * 3600 {
+        "5h"
+    } else if w.length <= 14 * DAY {
+        tr("Wk")
+    } else {
+        tr("Mo")
+    }
+}
+
+fn draw_filled_app_icon(ui: &mut Ui, st: &State, box_r: Rect, maker: &str, rem: Option<f32>) {
+    let c = &ui.c;
+    let rem = rem.unwrap_or(1.0).clamp(0.0, 1.0);
+    let used = 1.0 - rem;
+    let ink = if c.dark { Color::WHITE } else { smooth_core::color::rgb(0x16181d) };
+    let mist = if used > 0.92 {
+        c.bad
+    } else if used > 0.8 {
+        c.warn
+    } else {
+        ink
+    };
+    let q = (box_r.h * 0.28).min(8.0);
+    let icon_r = box_r.inset(2.0, 2.0);
+    let key = service_app(st, maker);
+    let bmp = key.as_deref().and_then(|k| st.app_icon(k));
+    let is_codex = maker.eq_ignore_ascii_case("Codex");
+
+    // Whisper-soft ambient backdrop (no loud colored square or hard border).
+    ui.p.fill(box_r, q, mist.alpha(if c.dark { 0.045 } else { 0.035 }));
+
+    // Empty/consumed upper region: ghostly whisper silhouette + very faint monochrome linework.
+    if !is_codex {
+        if let Some(b) = &bmp {
+            ui.p.image_fit(b, icon_r, 0.14);
+        }
+        let line_r = icon_r.inset(1.5, 1.5);
+        if !super::marks::draw_stroke(ui.p, maker, line_r, 1.35, ink.alpha(0.18)) {
+            if bmp.is_none() {
+                super::marks::draw(ui.p, maker, line_r, ink.alpha(0.18));
+            }
+        }
+    } else if let Some(b) = &bmp {
+        ui.p.image_fit(b, icon_r, 0.18);
+    } else {
+        super::marks::draw_stroke(ui.p, maker, icon_r.inset(1.5, 1.5), 1.35, ink.alpha(0.18));
+    }
+
+    // Bottom-up remaining capacity fill: faint ambient wash + razor-sharp monochrome black/white lines.
+    let fill_h = (box_r.h * rem).round();
+    if fill_h >= 1.0 {
+        ui.p.clip(rect(box_r.x, box_r.bottom() - fill_h, box_r.w, fill_h));
+        let top_mist = mist.alpha(if c.dark { 0.095 } else { 0.065 });
+        let bot_mist = mist.alpha(if c.dark { 0.035 } else { 0.025 });
+        ui.p.fill_gradient(box_r, q, &[(0.0, top_mist), (1.0, bot_mist)], false);
+        if !is_codex {
+            if let Some(b) = &bmp {
+                ui.p.image_fit(b, icon_r, 0.24);
+            }
+            let line_r = icon_r.inset(1.5, 1.5);
+            if !super::marks::draw_stroke(ui.p, maker, line_r, 1.55, ink.alpha(0.95)) && bmp.is_none() {
+                super::marks::draw(ui.p, maker, line_r, ink.alpha(0.95));
+            }
+        } else if let Some(b) = &bmp {
+            ui.p.image_fit(b, icon_r, 0.96);
+        } else {
+            super::marks::draw_stroke(ui.p, maker, icon_r.inset(1.5, 1.5), 1.55, ink.alpha(0.95));
+        }
+        ui.p.unclip();
+    }
+
+    // Subtle hairline horizon marking the capacity level.
+    if fill_h >= 3.0 && fill_h <= box_r.h - 3.0 {
+        let level_y = box_r.bottom() - fill_h - 0.5;
+        let line_r = rect(box_r.x + 2.5, level_y, box_r.w - 5.0, 0.9);
+        ui.p.fill_gradient(line_r, 0.45, &[(0.0, ink.alpha(0.0)), (0.5, ink.alpha(0.32)), (1.0, ink.alpha(0.0))], true);
+    }
+}
+
+fn ai_icons_capsule(f: &mut Flow, st: &State, all: &[(&Plan, Vec<Window>)]) {
+    let (c, cfg) = (f.c, &st.cfg.ai);
+    for (i, (p, windows)) in all.iter().filter(|(p, w)| !w.is_empty() || p.balance.is_some()).enumerate() {
+        let rem = (!windows.is_empty()).then(|| windows.iter().map(|w| (1.0 - w.used / 100.0).clamp(0.0, 1.0)).fold(1.0f32, f32::min));
+        let val_color = |w: &Window, primary: bool| {
+            let v = w.used / 100.0;
+            if v > 0.8 { load_color(&c, v) } else if primary { c.text } else { c.dim }
+        };
+
+        if f.down {
+            if i > 0 {
+                f.add(1.0, |ui, r| ui.p.fill(rect(r.x + 8.0, r.y, r.w - 16.0, 1.0), 0.5, c.line));
+                f.gap(4.0);
+            }
+            let maker = p.maker.clone();
+            f.add(26.0, |ui, r| {
+                let box_r = r.center(26.0, 26.0);
+                draw_filled_app_icon(ui, st, box_r, &maker, rem);
+            });
+            f.gap(2.0);
+            for (wi, w) in windows.iter().take(2).enumerate() {
+                let txt = format!("{} {}", ai_tag(w), percent(cfg.shown(w.used / 100.0)));
+                f.text(&txt, 9.0, if wi == 0 { 650 } else { 550 }, val_color(w, wi == 0));
+            }
+            if windows.is_empty() {
+                if let Some(b) = &p.balance {
+                    f.text(&b.text(), 9.5, 600, if b.amount > 0.0 { c.text } else { c.bad });
+                }
+            }
+            continue;
+        }
+
+        if i > 0 {
+            f.gap(7.0);
+            f.add(1.0, |ui, r| ui.p.fill(rect(r.x, r.cy() - 10.0, 1.0, 20.0), 0.5, c.line));
+            f.gap(7.0);
+        }
+
+        let maker = p.maker.clone();
+        f.add(26.0, |ui, r| {
+            let box_r = r.center(26.0, 26.0);
+            draw_filled_app_icon(ui, st, box_r, &maker, rem);
+        });
+        f.step(6.0);
+
+        match windows.as_slice() {
+            [w0, w1, ..] => {
+                let t0 = ai_tag(w0);
+                let t1 = ai_tag(w1);
+                let v0 = percent(cfg.shown(w0.used / 100.0));
+                let v1 = percent(cfg.shown(w1.used / 100.0));
+                let tag_w = f.wide(t0, 9.5, 550).max(f.wide(t1, 9.5, 550)).ceil() + 4.0;
+                let val_w = f.wide(&percent(1.0), 11.5, 650).max(f.wide(&v0, 11.5, 650)).max(f.wide(&v1, 11.5, 650)).ceil() + 1.0;
+                let col0 = val_color(w0, true);
+                let col1 = val_color(w1, false);
+                f.add(tag_w + val_w, |ui, r| {
+                    let top = rect(r.x, r.cy() - 13.0, r.w, 12.5);
+                    let bot = rect(r.x, r.cy() + 0.5, r.w, 12.5);
+                    ui.text(t0, rect(top.x, top.y + 0.5, tag_w, top.h), 9.5, 550, c.faint);
+                    ui.right(&v0, rect(top.x + tag_w, top.y, val_w, top.h), 11.5, 650, col0);
+                    ui.text(t1, rect(bot.x, bot.y + 0.5, tag_w, bot.h), 9.5, 550, c.faint);
+                    ui.right(&v1, rect(bot.x + tag_w, bot.y, val_w, bot.h), 11.5, 600, col1);
+                });
+            }
+            [w0] => {
+                let t0 = ai_tag(w0);
+                let v0 = percent(cfg.shown(w0.used / 100.0));
+                let tag_w = f.wide(t0, 9.5, 550).ceil() + 4.0;
+                let val_w = f.wide(&percent(1.0), 12.5, 650).max(f.wide(&v0, 12.5, 650)).ceil() + 1.0;
+                let col0 = val_color(w0, true);
+                f.add(tag_w + val_w, |ui, r| {
+                    ui.text(t0, rect(r.x, r.cy() - 6.0, tag_w, 13.0), 9.5, 550, c.faint);
+                    ui.right(&v0, rect(r.x + tag_w, r.cy() - 8.0, val_w, 16.0), 12.5, 650, col0);
+                });
+            }
+            [] => {
+                if let Some(b) = &p.balance {
+                    f.text(&b.text(), 12.5, 600, if b.amount > 0.0 { c.text } else { c.bad });
+                }
+            }
+        }
+    }
+}
+
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
@@ -760,6 +1149,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     };
     f.gap(before);
     match i {
+        Island::System => system_capsule(f, st, form),
         Island::Memory => filled(f, form, g::MEMORY, st.stats.mem_used, st.stats.mem_total),
         Island::Cpu => busy(f, form, g::CPU, Some(st.stats.cpu), &st.cpu),
         Island::Gpu => match gpu(st) {
@@ -857,7 +1247,12 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.gap(7.0);
                     f.text(tr("AI limits"), 12.5, 400, c.dim);
                 }
-            }
+            } else if cfg.detail == Detail::Icons {
+                let pairs: Vec<_> = all.iter().filter_map(|(p, w)| p.map(|p| (p, w.clone()))).collect();
+                if !pairs.is_empty() {
+                    ai_icons_capsule(f, st, &pairs);
+                }
+            } else {
             let edge = (f.h - size) / 2.0;
             for (i, (p, windows)) in all.iter().enumerate() {
                 let ringed = !windows.is_empty();
@@ -893,6 +1288,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             if quiet && all.last().is_some_and(|x| !x.1.is_empty()) {
                 f.x += edge;
                 return;
+            }
             }
         }
         // The week is a line below the number.
@@ -1783,7 +2179,21 @@ mod tests {
         st.stats.mem_used += 1 << 30;
         let now = meters(&st);
         assert_ne!(now[0], was[0]);
-        assert_eq!(now[1..], was[1..]);
+        assert_ne!(now[5], was[5]);
+        assert_eq!(now[1..5], was[1..5]);
+    }
+
+    #[test]
+    fn merging_system_capsule_replaces_separate_meters_in_place() {
+        use smooth_core::config::{Bar, Island};
+        let mut bar = Bar::default();
+        bar.order = vec![Island::Pill, Island::Memory, Island::Disk, Island::Cpu, Island::Apps];
+        bar.merge_system();
+        assert_eq!(bar.order, vec![Island::Pill, Island::System, Island::Apps]);
+        // Re-running merge keeps System in place without duplicating it.
+        bar.order = vec![Island::Pill, Island::Memory, Island::System, Island::Cpu, Island::Apps];
+        bar.merge_system();
+        assert_eq!(bar.order, vec![Island::Pill, Island::System, Island::Apps]);
     }
 
     #[test]
@@ -1942,5 +2352,54 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+
+    #[test]
+    fn ai_icons_capsule_skips_codex_plus_plus_and_fits_both_bars() {
+        use super::*;
+        use smooth_core::config::{Detail, Edge};
+        use smooth_core::date::DAY;
+        use smooth_core::usage::{Plan, Window};
+        let mut st = State::new(Default::default(), plain());
+        st.apps.push(smooth_platform::apps::App {
+            id: r"D:\Codex++\codex-plus-plus.exe".into(),
+            name: "Codex++".into(),
+            ..Default::default()
+        });
+        assert!(!service_app(&st, "Codex").is_some_and(|k| k.contains("codex-plus-plus")));
+        st.apps.push(smooth_platform::apps::App {
+            id: "OpenAI.Codex_2p2nqsd0c76g0!App".into(),
+            name: "ChatGPT".into(),
+            place: r"C:\Apps\OpenAI.Codex".into(),
+            ..Default::default()
+        });
+        assert_eq!(codex_package_dir(&st).as_deref(), Some(std::path::Path::new(r"C:\Apps\OpenAI.Codex")));
+
+        st.cfg.ai.detail = Detail::Icons;
+        st.cfg.ai.both = true;
+        st.accounts = vec![
+            Plan {
+                id: "codex".into(),
+                name: "Codex".into(),
+                maker: "Codex".into(),
+                windows: vec![Window { used: 8.0, length: 5 * 3600, ..Default::default() }, Window { used: 30.0, length: 7 * DAY, ..Default::default() }],
+                ..Default::default()
+            },
+            Plan {
+                id: "antigravity".into(),
+                name: "Antigravity".into(),
+                maker: "Antigravity".into(),
+                windows: vec![Window { used: 46.0, length: 5 * 3600, ..Default::default() }, Window { used: 47.0, length: 7 * DAY, ..Default::default() }],
+                ..Default::default()
+            },
+        ];
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let horiz = size(&st, &sh, ctx, Island::Ai);
+        assert_eq!(horiz.1, H);
+        assert!(horiz.0 < 230.0, "compact two-account capsule width: {}", horiz.0);
+        st.cfg.bar.edge = Edge::Left;
+        let upright = size(&st, &sh, ctx, Island::Ai);
+        assert_eq!(upright.0, H);
     }
 }

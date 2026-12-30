@@ -81,7 +81,7 @@ choice!(
 );
 choice!(
     /// How much of the AI limits the bar shows: only rings, one inside the other or side by side, or also numbers, with symbols or names.
-    Detail { Rings, Apart, Numbers, Marks, Names }
+    Detail { Rings, Apart, Numbers, Marks, Names, Icons }
 );
 choice!(
     /// Which news of the agents in a program the pill tells: none, only when one cannot go on alone, or also when one is done.
@@ -215,6 +215,7 @@ pub enum Island {
     Status,
     Pill,
     Apps,
+    System,
     Memory,
     Cpu,
     Gpu,
@@ -234,6 +235,7 @@ impl Island {
         Island::Status,
         Island::Pill,
         Island::Apps,
+        Island::System,
         Island::Memory,
         Island::Cpu,
         Island::Gpu,
@@ -249,7 +251,7 @@ impl Island {
     ];
     /// Those that measure the computer.
     pub fn meter(self) -> bool {
-        matches!(self, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network)
+        matches!(self, Island::System | Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network)
     }
     /// The pill, the apps and the clock are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
@@ -341,6 +343,7 @@ pub enum Tool {
     TaskManager,
     Files,
     Settings,
+    Cleaner,
 }
 /// Those programs. Empty is the one of Windows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -350,6 +353,8 @@ pub struct Tools {
     pub file_manager: String,
     /// Gets the address of the page, such as `ms-settings:display`.
     pub settings: String,
+    /// Program launched by "Free up space" (empty auto-detects LightC).
+    pub disk_cleaner: String,
 }
 impl Tools {
     pub fn slot(&mut self, t: Tool) -> &mut String {
@@ -357,6 +362,7 @@ impl Tools {
             Tool::TaskManager => &mut self.task_manager,
             Tool::Files => &mut self.file_manager,
             Tool::Settings => &mut self.settings,
+            Tool::Cleaner => &mut self.disk_cleaner,
         }
     }
     /// The path of the program that was chosen. "Copy as path" puts quotes around it.
@@ -365,9 +371,38 @@ impl Tools {
             Tool::TaskManager => &self.task_manager,
             Tool::Files => &self.file_manager,
             Tool::Settings => &self.settings,
+            Tool::Cleaner => &self.disk_cleaner,
         };
         Some(p.trim().trim_matches('"').trim()).filter(|p| !p.is_empty())
     }
+    /// Configured disk cleanup program or auto-detected LightC executable/shortcut.
+    pub fn disk_cleaner(&self) -> Option<String> {
+        if let Some(p) = self.chosen(Tool::Cleaner) {
+            if std::path::Path::new(p).exists() {
+                return Some(p.to_owned());
+            }
+        }
+        auto_lightc()
+    }
+}
+fn auto_lightc() -> Option<String> {
+    let mut candidates = vec![
+        r"E:\LightC\LightC.exe".to_owned(),
+        r"D:\LightC\LightC.exe".to_owned(),
+        r"C:\Program Files\LightC\LightC.exe".to_owned(),
+        r"C:\Program Files (x86)\LightC\LightC.exe".to_owned(),
+        r"D:\Desktop\LightC.lnk".to_owned(),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(format!(r"{local}\Programs\LightC\LightC.exe"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        candidates.push(format!(r"{roaming}\Microsoft\Windows\Start Menu\Programs\LightC.lnk"));
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        candidates.push(format!(r"{home}\Desktop\LightC.lnk"));
+    }
+    candidates.into_iter().find(|p| std::path::Path::new(p).is_file())
 }
 impl Tool {
     /// Whose work it is to open this, and the words the program gets for it.
@@ -545,6 +580,8 @@ pub struct Bar {
     /// Show a window whole while pointing at its preview.
     pub peek: bool,
     pub meters: Meters,
+    /// Show the CPU mini-curve inside the merged system monitor capsule.
+    pub system_curve: bool,
     pub disk: DiskShows,
     /// Which drive the disk island is about, by its letter. Empty is the first one, `all` all of them together.
     pub drive: String,
@@ -676,6 +713,23 @@ impl Bar {
         let Some(z) = to else { return };
         let row = self.row_mut(z);
         row.insert(if z == Zone::Right && i != Island::ShowDesktop { 0 } else { row.len() }, i);
+    }
+    /// Replace separate CPU, Memory, and Disk islands with the combined System capsule in place.
+    pub fn merge_system(&mut self) {
+        let mut target_zone = None;
+        for z in Self::ZONES {
+            let row = self.row_mut(z);
+            if let Some(pos) = row.iter().position(|x| matches!(x, Island::System | Island::Cpu | Island::Memory | Island::Disk)) {
+                target_zone.get_or_insert(z);
+                if target_zone == Some(z) && !row.contains(&Island::System) {
+                    row.insert(pos, Island::System);
+                }
+            }
+            row.retain(|x| !matches!(x, Island::Cpu | Island::Memory | Island::Disk));
+        }
+        if target_zone.is_none() {
+            self.put(Island::System, Some(Zone::Middle));
+        }
     }
     /// Move an island into a row, behind another one there, or to its beginning.
     pub fn move_to(&mut self, i: Island, to: Zone, after: Option<Island>) {
@@ -1094,6 +1148,8 @@ pub struct Ai {
     /// Read what the Claude app and Claude Code tell.
     pub claude: bool,
     pub codex: bool,
+    /// Ask Antigravity (`agy usage --json`) for quota usage.
+    pub antigravity: bool,
     /// Ask Claude Code itself, which starts it for a moment. The same for Codex.
     pub ask_claude: bool,
     pub ask_codex: bool,
@@ -1221,6 +1277,7 @@ impl Default for Bar {
             previews: Previews::Always,
             peek: false,
             meters: Meters::Full,
+            system_curve: true,
             disk: DiskShows::Free,
             drive: String::new(),
             adapter: String::new(),
@@ -1377,6 +1434,7 @@ impl Default for Ai {
             t3: true,
             claude: true,
             codex: true,
+            antigravity: true,
             ask_claude: false,
             ask_codex: false,
             orca: false,
@@ -1617,10 +1675,10 @@ mod tests {
     }
     #[test]
     fn a_program_stands_in_for_one_of_windows() {
-        let all = [Tool::TaskManager, Tool::Files, Tool::Settings];
+        let all = [Tool::TaskManager, Tool::Files, Tool::Settings, Tool::Cleaner];
         assert!(all.iter().all(|t| Config::default().tools.chosen(*t).is_none()));
         let mut c = Config::parse("[tools]\ntask_manager = ' \"C:\\Tools\\Tasks.exe\" '\nfile_manager = '\"\"'\nsettings = 5");
-        assert_eq!(all.map(|t| c.tools.chosen(t)), [Some(r"C:\Tools\Tasks.exe"), None, None]);
+        assert_eq!(all.map(|t| c.tools.chosen(t)), [Some(r"C:\Tools\Tasks.exe"), None, None, None]);
         *c.tools.slot(Tool::Settings) = r"D:\Set.exe".into();
         assert_eq!(c.tools.chosen(Tool::Settings), Some(r"D:\Set.exe"));
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);

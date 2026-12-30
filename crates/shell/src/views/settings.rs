@@ -315,8 +315,15 @@ pub fn at_rest() -> [(AtRest, &'static str); 6] {
 }
 
 /// How much of the limits the bar can show.
-pub fn details() -> [(Detail, &'static str); 5] {
-    [(Detail::Rings, tr("Only rings")), (Detail::Apart, tr("A ring for each account")), (Detail::Numbers, tr("Numbers")), (Detail::Marks, tr("Symbols too")), (Detail::Names, tr("Names too"))]
+pub fn details() -> [(Detail, &'static str); 6] {
+    [
+        (Detail::Rings, tr("Only rings")),
+        (Detail::Apart, tr("A ring for each account")),
+        (Detail::Numbers, tr("Numbers")),
+        (Detail::Marks, tr("Symbols too")),
+        (Detail::Names, tr("Names too")),
+        (Detail::Icons, tr("Icon fill")),
+    ]
 }
 
 pub fn island_name(i: Island) -> &'static str {
@@ -326,6 +333,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Desktops => tr("Virtual desktops"),
         Island::Pill => tr("Pill"),
         Island::Apps => tr("Apps"),
+        Island::System => tr("System monitor"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
         Island::Gpu => tr("Graphics card"),
@@ -354,6 +362,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "tools.task_manager",
             "tools.file_manager",
             "tools.settings",
+            "tools.disk_cleaner",
         ],
         Page::Look => &[
             "look.theme",
@@ -413,6 +422,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.left",
             "bar.right",
             "bar.meters",
+            "bar.system_curve",
             "bar.disk",
             "bar.drive",
             "bar.adapter",
@@ -515,7 +525,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.antigravity", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -587,13 +597,17 @@ fn general(l: &mut List) {
     stand_ins(l);
 }
 
-/// The three programs of Windows another one can take the place of.
+/// The programs of Windows another one can take the place of.
 fn stand_ins(l: &mut List) {
     l.section(tr("Programs"));
-    for (t, title) in [(Tool::TaskManager, tr("Task Manager")), (Tool::Files, tr("File manager")), (Tool::Settings, tr("Windows settings"))] {
+    for (t, title) in [(Tool::TaskManager, tr("Task Manager")), (Tool::Files, tr("File manager")), (Tool::Settings, tr("Windows settings")), (Tool::Cleaner, tr("Disk cleanup"))] {
         match l.ui.st.cfg.tools.chosen(t) {
             Some(p) => l.button(title, p, tr("Reset"), Act::Set(Rc::new(move |c| c.tools.slot(t).clear()))),
-            None => l.button(title, tr("The one that comes with Windows"), tr("Choose"), Act::ChooseTool(t)),
+            None => {
+                let fallback = if t == Tool::Cleaner { l.ui.st.cfg.tools.disk_cleaner() } else { None };
+                let sub = fallback.as_deref().unwrap_or(tr("The one that comes with Windows"));
+                l.button(title, sub, tr("Choose"), Act::ChooseTool(t));
+            }
         }
     }
 }
@@ -851,6 +865,15 @@ fn islands(l: &mut List) {
                 let sub = l.room(i);
                 l.pick(island_name(i), sub, &places)
             }
+        }
+        if i == Island::System && now.is_some() {
+            l.toggle(tr("Show CPU curve"), "", cfg.bar.system_curve, |c| c.bar.system_curve ^= true);
+            if cfg.bar.zone(Island::Disk).is_none() {
+                l.pick(tr("Disk readout"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+        }
+        if i == Island::System && now.is_none() && [Island::Memory, Island::Cpu, Island::Disk].into_iter().any(|x| cfg.bar.zone(x).is_some()) {
+            l.button(tr("Combine CPU, memory and disk"), tr("Merge into one system monitor capsule"), tr("Merge"), Act::Set(Rc::new(|c| c.bar.merge_system())));
         }
         if i == Island::Disk && now.is_some() {
             l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
@@ -1318,12 +1341,18 @@ fn keys(l: &mut List) {
 
 /// How it went when a program was asked for its limits.
 fn asked(o: Outcome, who: Who) -> String {
+    let name = match who {
+        Who::Claude => "Claude Code",
+        Who::Codex => "Codex",
+        Who::Antigravity => "Antigravity",
+    };
     match o {
         Outcome::None | Outcome::Limits => tr("Starts it for a moment now and then. That costs nothing from the limit"),
         Outcome::Missing if who == Who::Claude => tr("Claude Code was not found on this computer"),
+        Outcome::Missing if who == Who::Antigravity => tr("Antigravity CLI (agy) was not found on this computer"),
         Outcome::Missing => tr("Codex was not found on this computer"),
         Outcome::Old => tr("Your Claude Code is too old for this. Please update it"),
-        Outcome::Silent => return tr("{} did not answer. Smooth will try again").replace("{}", if who == Who::Claude { "Claude Code" } else { "Codex" }),
+        Outcome::Silent => return tr("{} did not answer. Smooth will try again").replace("{}", name),
         Outcome::Nothing => tr("It named no limits. Is it up to date and signed in with a plan?"),
         Outcome::Spent => tr("Stopped until Smooth restarts, as asking was not free"),
     }
@@ -1372,6 +1401,7 @@ fn ai(l: &mut List) {
         c.ai.ask_codex = !(c.ai.codex && c.ai.ask_codex);
         c.ai.codex |= c.ai.ask_codex;
     });
+    l.toggle("Antigravity", &asked(st.found.asked[Who::Antigravity as usize], Who::Antigravity), cfg.ai.antigravity, |c| c.ai.antigravity ^= true);
     for (i, s) in cfg.ai.sources.iter().enumerate() {
         let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
         let sub = match st.found.own.get(i) {

@@ -320,6 +320,8 @@ pub enum Act {
     StudyStop,
     StudySphere,
     StudyDialNudge(i64),
+    SystemTab(u8),
+    FreeSpace,
     TimerPause,
     TimerStop,
     Stopwatch,
@@ -772,6 +774,7 @@ pub struct State {
 
     // The interface itself.
     pub tab: Tab,
+    pub system_tab: u8,
     pub day: Date,
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
@@ -970,6 +973,7 @@ impl State {
             timer: None,
             study: Default::default(),
             tab: Tab::Stash,
+            system_tab: 0,
             day: Date::of(now),
             month: false,
             drafts: Default::default(),

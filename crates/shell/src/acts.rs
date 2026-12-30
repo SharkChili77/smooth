@@ -344,6 +344,32 @@ impl App {
             Act::StudyPause => self.pause_study(),
             Act::StudySphere => {}
             Act::StudyDialNudge(steps) => self.sphere_step(steps),
+            Act::SystemTab(tab) => {
+                let w = What::Widget(Island::System);
+                if at.slot != Slot::Pop && self.is_open(&w, at.monitor) && !self.soft && self.st.system_tab == tab {
+                    self.close(true);
+                } else {
+                    self.st.system_tab = tab.min(2);
+                    self.dirty |= topic::STATS | topic::VIEW;
+                    self.later(Tick::Stats, 0);
+                    if at.slot != Slot::Pop || !self.is_open(&w, at.monitor) {
+                        let from = floats(&self.st, &w).then_some(at.from).filter(|r| r.w > 1.0 && r.h > 1.0);
+                        self.open(w, Some(at.monitor), from);
+                    }
+                }
+            }
+            Act::FreeSpace => {
+                self.expect();
+                self.close(false);
+                let tools = self.st.cfg.tools.clone();
+                util::thread("open", move || {
+                    if let Some(cleaner) = tools.disk_cleaner() {
+                        util::open(&cleaner);
+                    } else {
+                        launch(&tools, "ms-settings:storagesense");
+                    }
+                });
+            }
             Act::Picker(open) => self.picker(open),
             Act::Dial(drum, compact) => {
                 if compact {
