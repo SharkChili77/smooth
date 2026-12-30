@@ -502,6 +502,9 @@ impl Overlay {
         let dynamic = look.dynamic_islands && st.look.transparency && look.glass != smooth_core::config::Glass::Solid;
         let base_strength = if dynamic { look.reflection_percent as f32 / 100.0 } else { 0.0 };
         let base_clarity = if dynamic { look.clarity_percent as f32 / 100.0 } else { 0.0 };
+        let liquid_clarity = look.liquid_clarity_percent as f32 / 100.0;
+        let refraction = look.refraction_percent as f32 / 100.0;
+        let rim_glow = look.rim_glow_percent as f32 / 100.0;
         for (_, surface) in &self.bar {
             let light = if matches!(surface.what, What::Island(_)) {
                 self.fill.lightness(surface.rect.cx() / self.ctx.w)
@@ -513,7 +516,17 @@ impl Overlay {
             let show_dynamic = dynamic && matches!(surface.what, What::Island(i) if i != Island::ShowDesktop);
             let strength = if show_dynamic { base_strength } else { 0.0 };
             let clarity = if show_dynamic { base_clarity } else { 0.0 };
-            let _ = surface.glass.island_finish(opacity, white, fade, strength, st.pal.dark, clarity);
+            let _ = surface.glass.island_finish(
+                opacity,
+                white,
+                fade,
+                strength,
+                st.pal.dark,
+                clarity,
+                liquid_clarity,
+                refraction,
+                rim_glow,
+            );
             if motion.reduced {
                 let _ = surface.glass.reflect(None);
             }
@@ -524,10 +537,12 @@ impl Overlay {
     fn apply_panel_finish(&self, st: &State, fade: Duration) {
         let look = &st.cfg.look;
         let dynamic = look.dynamic_islands && st.look.transparency && look.glass != smooth_core::config::Glass::Solid;
-        let strength = if dynamic && st.pal.dark { look.reflection_percent as f32 / 100.0 * 0.65 } else { 0.0 };
-        let clarity = if dynamic && st.pal.dark { look.clarity_percent as f32 / 100.0 } else { 0.0 };
-        for surface in [&self.pop, &self.sheet].into_iter().flatten() {
-            let _ = surface.glass.panel_finish(strength, st.pal.dark, clarity, fade);
+        let strength = if dynamic && st.pal.dark { look.reflection_percent as f32 / 100.0 * 0.70 } else { 0.0 };
+        let liquid_clarity = look.liquid_clarity_percent as f32 / 100.0;
+        let refraction = look.refraction_percent as f32 / 100.0;
+        let rim_glow = look.rim_glow_percent as f32 / 100.0;
+        for surface in [&self.pop, &self.sheet, &self.menu, &self.note, &self.tip].into_iter().flatten() {
+            let _ = surface.glass.panel_finish(strength, st.pal.dark, liquid_clarity, refraction, rim_glow, fade);
         }
     }
 

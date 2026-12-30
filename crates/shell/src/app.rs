@@ -979,7 +979,7 @@ impl App {
                     let fade = if self.motion.reduced {
                         Duration::ZERO
                     } else {
-                        Duration::from_millis(self.st.cfg.bar.fill_fade_ms.max(240) as u64)
+                        Duration::from_millis(self.st.cfg.look.theme_fade_ms as u64)
                     };
                     self.restyle_smooth(fade);
                 } else if scale_changed {

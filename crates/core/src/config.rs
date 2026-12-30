@@ -449,6 +449,10 @@ pub struct Switcher {
 pub struct Look {
     pub theme: Theme,
     pub desktop_liquid_glass: bool,
+    pub liquid_clarity_percent: u8,
+    pub refraction_percent: u8,
+    pub rim_glow_percent: u8,
+    pub theme_fade_ms: u16,
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
@@ -1130,6 +1134,10 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             desktop_liquid_glass: true,
+            liquid_clarity_percent: 82,
+            refraction_percent: 78,
+            rim_glow_percent: 85,
+            theme_fade_ms: 260,
             glass: Glass::Live,
             tint: 0.62,
             dynamic_islands: true,

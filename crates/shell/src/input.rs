@@ -1013,6 +1013,10 @@ impl App {
             Slide::Reflection => self.set(|c| c.look.reflection_percent = (100.0 * v).round() as u8),
             Slide::Preset(i) => self.set(|c| c.home.focus_presets[*i] = (240.0 * v).round().max(1.0) as i64),
             Slide::Clarity => self.set(|c| c.look.clarity_percent = (100.0 * v).round() as u8),
+            Slide::LiquidClarity => self.set(|c| c.look.liquid_clarity_percent = (100.0 * v).round() as u8),
+            Slide::Refraction => self.set(|c| c.look.refraction_percent = (100.0 * v).round() as u8),
+            Slide::RimGlow => self.set(|c| c.look.rim_glow_percent = (100.0 * v).round() as u8),
+            Slide::ThemeFadeMs => self.set(|c| c.look.theme_fade_ms = (80.0 * v).round() as u16 * 10),
             Slide::SwitchFadeMs => self.set(|c| c.look.switch_fade_ms = (80.0 * v).round() as u16 * 10),
             Slide::SwitchGrain => self.set(|c| c.look.switch_grain_percent = (100.0 * v).round() as u8),
         }

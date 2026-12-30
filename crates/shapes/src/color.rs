@@ -175,29 +175,29 @@ impl Palette {
         let strength = strength.clamp(0.3, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
-            // Smoked obsidian liquid glass: deep dark body with optical clarity for blurred bloom
-            // and a bright directional Fresnel specular rim + cool bottom caustic glint.
-            let tint_top = (strength * 0.66).clamp(0.38, 0.72);
-            let tint_bot = (tint_top + 0.14).min(0.84);
-            let base = Color::from_hsl(h, 0.24, 0.085);
-            let deep = Color::from_hsl(h, 0.30, 0.032);
-            let cool = Color::from_hsl(212.0, 0.42, 0.88);
+            // Crystal-clear obsidian liquid glass: very low center tint so background shines
+            // brightly through, paired with an Apple-style diagonal Fresnel mercury rim.
+            let tint_top = (strength * 0.36).clamp(0.14, 0.42);
+            let tint_bot = (tint_top + 0.12).min(0.54);
+            let base = Color::from_hsl(h, 0.22, 0.065);
+            let deep = Color::from_hsl(h, 0.28, 0.024);
+            let cool = Color::from_hsl(212.0, 0.40, 0.92);
             Self {
                 dark,
-                text: rgb(0xf6f6f8),
-                dim: Color::WHITE.alpha(0.68),
-                faint: Color::WHITE.alpha(0.50),
-                card: Color::WHITE.alpha(0.075),
-                track: Color::WHITE.alpha(0.14),
-                well: Color::WHITE.alpha(0.07),
-                raised: Color::WHITE.alpha(0.19),
-                glow: Color::WHITE.alpha(0.08),
-                line: Color::WHITE.alpha(0.11),
+                text: rgb(0xf8f9fb),
+                dim: Color::WHITE.alpha(0.72),
+                faint: Color::WHITE.alpha(0.52),
+                card: Color::WHITE.alpha(0.068),
+                track: Color::WHITE.alpha(0.15),
+                well: Color::WHITE.alpha(0.075),
+                raised: Color::WHITE.alpha(0.20),
+                glow: Color::WHITE.alpha(0.09),
+                line: Color::WHITE.alpha(0.12),
                 accent,
                 on_accent,
                 tint: (base.alpha(tint_top), deep.alpha(tint_bot)),
-                solid: Color::from_hsl(h, 0.14, 0.06),
-                rim: (Color::WHITE.alpha(0.44), cool.alpha(0.24)),
+                solid: Color::from_hsl(h, 0.14, 0.055),
+                rim: (Color::WHITE.alpha(0.78), cool.alpha(0.62)),
                 edge: None,
                 good: rgb(0x4ade80),
                 warn: rgb(0xfbbf24),

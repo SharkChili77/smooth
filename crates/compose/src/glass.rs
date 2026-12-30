@@ -41,6 +41,7 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     /// None at all, if nobody wants one.
     shadow: Option<CompositionNineGridBrush>,
+    bezel: CompositionNineGridBrush,
     shadow_reach: f32,
     /// How far it falls, and which way.
     shadow_drop: (f32, f32),
@@ -63,9 +64,58 @@ impl GlassStyle {
             Ok(nine)
         };
         let shadow = if strength > 0.0 { Some(make()?) } else { None };
+        let bezel_inset = (18.0 * scale).round().max(12.0);
+        let bn = (bezel_inset * 2.0) as u32 + 4;
+        let bpx = bezel_pixels(bn, scale, bezel_inset - 1.0);
+        let blayer = gfx.layer()?;
+        blayer.paint(bn as f32, bn as f32, 1.0, |p| p.raw(bn, bn, &bpx))?;
+        blayer.stretch()?;
+        let bezel = gfx.compositor.CreateNineGridBrush()?;
+        bezel.SetInsets(bezel_inset)?;
+        bezel.SetSource(blayer.brush())?;
         let drop = (reach * 0.18).round();
-        Ok(GlassStyle { backdrop, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
+        Ok(GlassStyle { backdrop, shadow, bezel, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
     }
+}
+
+fn bezel_pixels(n: u32, scale: f32, corner: f32) -> Vec<u8> {
+    let half = n as f32 / 2.0;
+    let edge = half;
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    let s = scale.max(1.0);
+    for y in 0..n {
+        for x in 0..n {
+            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+            let (qx, qy) = (px - edge + corner, py - edge + corner);
+            let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+            let d = -sdf;
+            if d <= 0.0 || d >= 13.0 * s {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            // Outer white crystal cushion (0..1.6s), inner dark total-internal-reflection groove (1.2..4.2s),
+            // and soft peripheral caustic halo (3.4..12.5s), leaving center > 13s crystal clear.
+            let lip = (-((d - 0.5 * s) / (0.85 * s)).powi(2)).exp() * 0.24;
+            let groove = (-((d - 2.5 * s) / (1.05 * s)).powi(2)).exp() * 0.44;
+            let halo_t = ((d - 3.6 * s) / (8.8 * s)).clamp(0.0, 1.0);
+            let halo_rise = ((d - 2.8 * s) / (2.0 * s)).clamp(0.0, 1.0);
+            let halo = halo_rise * (1.0 - halo_t).powf(2.2) * 0.19;
+            let light_a = (lip + halo).clamp(0.0, 1.0);
+            // Blend cool white caustic light and dark refraction groove into premultiplied BGRA.
+            let total_a = (light_a + groove * (1.0 - light_a)).clamp(0.0, 1.0);
+            let r = (226.0 * halo + 255.0 * lip).min(255.0);
+            let g = (239.0 * halo + 255.0 * lip).min(255.0);
+            let b = (255.0 * (halo + lip)).min(255.0);
+            let factor = if total_a > 0.001 { light_a / total_a } else { 0.0 };
+            out.extend_from_slice(&[
+                (b * total_a * factor).round() as u8,
+                (g * total_a * factor).round() as u8,
+                (r * total_a * factor).round() as u8,
+                (total_a * 255.0).round() as u8,
+            ]);
+        }
+    }
+    out
 }
 
 fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
@@ -111,6 +161,8 @@ pub struct Glass {
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     tint_stops: Vec<CompositionColorGradientStop>,
+    bezel: SpriteVisual,
+    bezel_opacity: Cell<f32>,
     meniscus: SpriteVisual,
     meniscus_opacity: Cell<f32>,
     /// Hardly a trace of white, and only while the glass is drawn anew.
@@ -122,6 +174,7 @@ pub struct Glass {
     glass_mix: Cell<(f32, f32)>,
     reflection: RefCell<Option<Reflection>>,
     rim: ShapeVisual,
+    rim_brush: CompositionLinearGradientBrush,
     rim_shape: CompositionSpriteShape,
     rim_stops: Vec<CompositionColorGradientStop>,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -169,7 +222,8 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint, meniscus, white, veil) = (
+        let (backdrop, tint, bezel, meniscus, white, veil) = (
+            c.CreateSpriteVisual()?,
             c.CreateSpriteVisual()?,
             c.CreateSpriteVisual()?,
             c.CreateSpriteVisual()?,
@@ -187,20 +241,19 @@ impl Glass {
             tint_stops.push(stop);
         }
         tint.SetBrush(&tint_brush)?;
+        bezel.SetOpacity(0.0)?;
 
-        // iOS 26/27 spherical dark liquid glass sheen: top curved crown, deep crystal center, bottom caustic glint.
+        // Apple Liquid Glass diagonal specular arc sheen with clear crystal middle (zero center mud).
         let meniscus_brush = c.CreateLinearGradientBrush()?;
-        meniscus_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        meniscus_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        let cool = Color::from_hsl(214.0, 0.50, 0.76);
+        meniscus_brush.SetStartPoint(Vector2 { X: 0.05, Y: 0.0 })?;
+        meniscus_brush.SetEndPoint(Vector2 { X: 0.95, Y: 1.0 })?;
+        let cool = Color::from_hsl(214.0, 0.48, 0.86);
         for (at, col) in [
-            (0.0, Color::WHITE.alpha(0.24)),
-            (0.055, Color::WHITE.alpha(0.11)),
-            (0.16, Color::WHITE.alpha(0.02)),
-            (0.50, Color::BLACK.alpha(0.18)),
-            (0.85, cool.alpha(0.03)),
-            (0.955, cool.alpha(0.11)),
-            (1.0, Color::WHITE.alpha(0.18)),
+            (0.0, Color::WHITE.alpha(0.22)),
+            (0.09, Color::WHITE.alpha(0.05)),
+            (0.50, Color::WHITE.alpha(0.0)),
+            (0.91, cool.alpha(0.04)),
+            (1.0, Color::WHITE.alpha(0.14)),
         ] {
             meniscus_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
         }
@@ -211,7 +264,7 @@ impl Glass {
         white.SetOpacity(0.0)?;
         veil.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 1, R: 255, G: 255, B: 255 })?)?;
         veil.SetOpacity(0.0)?;
-        for v in [&backdrop, &tint, &meniscus, &white, &veil] {
+        for v in [&backdrop, &tint, &bezel, &meniscus, &white, &veil] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -232,7 +285,7 @@ impl Glass {
         rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
         let mut rim_stops = Vec::with_capacity(5);
-        for offset in [0.0_f32, 0.16, 0.50, 0.86, 1.0] {
+        for offset in [0.0_f32, 0.20, 0.50, 0.80, 1.0] {
             let stop = c.CreateColorGradientStop()?;
             stop.SetOffset(offset)?;
             rim_brush.ColorStops()?.Append(&stop)?;
@@ -254,6 +307,8 @@ impl Glass {
             backdrop,
             tint,
             tint_stops,
+            bezel,
+            bezel_opacity: Cell::new(0.0),
             meniscus,
             meniscus_opacity: Cell::new(0.0),
             veil,
@@ -264,6 +319,7 @@ impl Glass {
             glass_mix: Cell::new((1.0, 1.0)),
             reflection: RefCell::new(None),
             rim,
+            rim_brush,
             rim_shape: shape,
             rim_stops,
             content,
@@ -309,9 +365,9 @@ impl Glass {
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back (higher chroma boost in dark liquid glass).
+                    // Raw blur washes colours out; higher chroma boost keeps liquid glass vivid.
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.72 } else { 1.35 });
+                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.88 } else { 1.35 });
                     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
@@ -344,18 +400,31 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
 
+        self.bezel.SetBrush(&s.bezel)?;
+        let liquid = p.dark && p.edge.is_none();
+        if liquid {
+            self.rim_brush.SetStartPoint(Vector2 { X: 0.08, Y: 0.0 })?;
+            self.rim_brush.SetEndPoint(Vector2 { X: 0.92, Y: 1.0 })?;
+        } else {
+            self.rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            self.rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        }
         animate_stops(c, &self.tint_stops, &tint_stop_colors(p), time)?;
         animate_stops(c, &self.rim_stops, &rim_stop_colors(p), time)?;
-        self.rim_shape.SetStrokeThickness(if p.edge.is_some() { 2.0 } else if p.dark { 1.25 } else { 1.0 })?;
+        self.rim_shape.SetStrokeThickness(if p.edge.is_some() { 2.0 } else if liquid { 1.5 } else { 1.0 })?;
 
-        let meniscus = if p.dark && p.edge.is_none() { 1.0 } else { 0.0 };
-        self.meniscus_opacity.set(meniscus);
-        let meniscus_shown = if self.bare.get() { 0.0 } else { meniscus };
+        let layer_alpha = if liquid { 1.0 } else { 0.0 };
+        self.bezel_opacity.set(layer_alpha);
+        self.meniscus_opacity.set(layer_alpha);
+        let shown = if self.bare.get() { 0.0 } else { layer_alpha };
         if time.is_zero() {
+            self.bezel.StopAnimation(h!("Opacity"))?;
+            self.bezel.SetOpacity(shown)?;
             self.meniscus.StopAnimation(h!("Opacity"))?;
-            self.meniscus.SetOpacity(meniscus_shown)?;
+            self.meniscus.SetOpacity(shown)?;
         } else {
-            fade(&self.meniscus, None, meniscus_shown, time, Duration::ZERO)?;
+            fade(&self.bezel, None, shown, time, Duration::ZERO)?;
+            fade(&self.meniscus, None, shown, time, Duration::ZERO)?;
         }
 
         let Some(shadow) = &s.shadow else { return self.shadow.SetBrush(None::<&CompositionBrush>) };
@@ -468,29 +537,55 @@ impl Glass {
         Ok(())
     }
 
-    pub fn panel_finish(&self, strength: f32, dark: bool, clarity: f32, duration: Duration) -> Result<()> {
+    pub fn panel_finish(&self, strength: f32, dark: bool, liquid_clarity: f32, refraction: f32, rim_glow: f32, duration: Duration) -> Result<()> {
         let _ = self.reflection(strength, dark);
-        let tint = 1.0 - clarity * if dark { 0.28 } else { 0.0 };
+        let tint = if dark { (1.0 - liquid_clarity * 0.85).clamp(0.08, 1.0) } else { 1.0 };
         let (last_backdrop, last_tint) = self.glass_mix.get();
         if (last_backdrop - 1.0).abs() > 0.003 || (last_tint - tint).abs() > 0.003 {
             fade(&self.backdrop, None, 1.0, duration, Duration::ZERO)?;
             fade(&self.tint, None, tint, duration, Duration::ZERO)?;
             self.glass_mix.set((1.0, tint));
         }
+        if dark {
+            let b_target = if self.bare.get() { 0.0 } else { refraction };
+            let m_target = if self.bare.get() { 0.0 } else { rim_glow };
+            fade(&self.bezel, None, b_target, duration, Duration::ZERO)?;
+            fade(&self.meniscus, None, m_target, duration, Duration::ZERO)?;
+            fade(&self.rim, None, 0.20 + 0.80 * rim_glow, duration, Duration::ZERO)?;
+            self.bezel_opacity.set(refraction);
+            self.meniscus_opacity.set(rim_glow);
+        }
         if self.white_opacity.get() > 0.005 {
             fade(&self.white, None, 0.0, duration, Duration::ZERO)?;
-            fade(&self.rim, None, 1.0, duration, Duration::ZERO)?;
+            if !dark {
+                fade(&self.rim, None, 1.0, duration, Duration::ZERO)?;
+            }
             self.white_opacity.set(0.0);
         }
         Ok(())
     }
 
-    pub fn island_finish(&self, opacity: f32, white: f32, duration: Duration, strength: f32, dark: bool, clarity: f32) -> Result<()> {
+    pub fn island_finish(
+        &self,
+        opacity: f32,
+        white: f32,
+        duration: Duration,
+        strength: f32,
+        dark: bool,
+        clarity: f32,
+        liquid_clarity: f32,
+        refraction: f32,
+        rim_glow: f32,
+    ) -> Result<()> {
         let _ = self.reflection(strength, dark);
         // Host backdrop samples the wallpaper behind the overlay. On white, mix in
         // the actual edge fill below the island so dark wallpaper cannot muddy it.
         let backdrop = 1.0 - white * (1.0 - (1.0 - clarity).powi(2)) * 0.965;
-        let tint = 1.0 - clarity * if dark { 0.30 } else { 0.52 + 0.27 * white };
+        let tint = if dark {
+            (1.0 - liquid_clarity * 0.85).clamp(0.08, 1.0)
+        } else {
+            1.0 - clarity * (0.52 + 0.27 * white)
+        };
         let (last_backdrop, last_tint) = self.glass_mix.get();
         if (last_backdrop - backdrop).abs() > 0.003 || (last_tint - tint).abs() > 0.003 {
             fade(&self.backdrop, None, backdrop, duration, Duration::ZERO)?;
@@ -498,9 +593,20 @@ impl Glass {
             self.glass_mix.set((backdrop, tint));
         }
         let white = white * (1.0 - clarity);
+        if dark {
+            let b_target = if self.bare.get() { 0.0 } else { refraction };
+            let m_target = if self.bare.get() { 0.0 } else { rim_glow };
+            fade(&self.bezel, None, b_target, duration, Duration::ZERO)?;
+            fade(&self.meniscus, None, m_target, duration, Duration::ZERO)?;
+            fade(&self.rim, None, 0.20 + 0.80 * rim_glow, duration, Duration::ZERO)?;
+            self.bezel_opacity.set(refraction);
+            self.meniscus_opacity.set(rim_glow);
+        }
         if (self.white_opacity.get() - white).abs() > 0.005 {
             fade(&self.white, None, white, duration, Duration::ZERO)?;
-            fade(&self.rim, None, 1.0 - white, duration, Duration::ZERO)?;
+            if !dark {
+                fade(&self.rim, None, 1.0 - white, duration, Duration::ZERO)?;
+            }
             self.white_opacity.set(white);
         }
         if (self.shadow_opacity.get() - opacity).abs() > 0.005 {
@@ -595,6 +701,7 @@ impl Glass {
         }
         let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
         parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))?;
+        fade(&self.bezel, None, if on { 0.0 } else { self.bezel_opacity.get() }, time, Duration::ZERO)?;
         fade(&self.meniscus, None, if on { 0.0 } else { self.meniscus_opacity.get() }, time, Duration::ZERO)
     }
     /// It ends where windows begin, so it throws no shadow on them.
@@ -921,18 +1028,18 @@ fn rim_stop_colors(p: &Palette) -> [Color; 5] {
         if p.rim.0.a <= 0.001 {
             return [Color::WHITE.alpha(0.0); 5];
         }
-        let peak = p.rim.0.a.max(0.42);
-        let bot = p.rim.1.a.max(0.22);
-        let cool = Color::from_hsl(212.0, 0.44, 0.90);
+        let peak = p.rim.0.a.max(0.75);
+        let bot = p.rim.1.a.max(0.55);
+        let cool = Color::from_hsl(212.0, 0.36, 0.94);
         [
-            Color::WHITE.alpha((peak * 1.15).min(0.62)),
-            Color::WHITE.alpha(peak * 0.42),
-            Color::WHITE.alpha(peak * 0.16),
-            cool.alpha(bot * 0.75),
-            cool.alpha((bot * 1.4).min(0.42)),
+            Color::WHITE.alpha((peak * 1.12).min(0.92)),
+            Color::WHITE.alpha(peak * 0.34),
+            Color::WHITE.alpha(peak * 0.08),
+            cool.alpha(bot * 0.42),
+            cool.alpha((bot * 1.15).min(0.76)),
         ]
     } else {
-        [0.0_f32, 0.16, 0.50, 0.86, 1.0].map(|t| p.rim.0.mix(p.rim.1, t))
+        [0.0_f32, 0.20, 0.50, 0.80, 1.0].map(|t| p.rim.0.mix(p.rim.1, t))
     }
 }
 

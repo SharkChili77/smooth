@@ -358,6 +358,10 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         Page::Look => &[
             "look.theme",
             "look.desktop_liquid_glass",
+            "look.liquid_clarity_percent",
+            "look.refraction_percent",
+            "look.rim_glow_percent",
+            "look.theme_fade_ms",
             "look.glass",
             "look.dynamic_islands",
             "look.clarity_percent",
@@ -607,6 +611,12 @@ fn look(l: &mut List) {
                 cfg.look.desktop_liquid_glass,
                 |c| c.look.desktop_liquid_glass ^= true,
             );
+            if cfg.look.desktop_liquid_glass {
+                l.range(tr("Liquid glass clarity"), cfg.look.liquid_clarity_percent.into(), 100, "%", Slide::LiquidClarity);
+                l.range(tr("Edge refraction depth"), cfg.look.refraction_percent.into(), 100, "%", Slide::Refraction);
+                l.range(tr("Specular rim highlight"), cfg.look.rim_glow_percent.into(), 100, "%", Slide::RimGlow);
+                l.range(tr("Light/dark transition"), cfg.look.theme_fade_ms, 800, " ms", Slide::ThemeFadeMs);
+            }
         }
         if st.look.transparency {
             l.pick(

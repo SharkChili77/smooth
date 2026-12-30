@@ -998,3 +998,7 @@ Switch fade duration = 应用切换动效时长
 Switch fade grain = 切换背景细腻度
 Desktop dark liquid glass = 桌面暗黑液态玻璃
 Use iOS-style dark liquid glass on desktop, and switch back on maximised or bright screens = 回到桌面或深色背景时切换为 iOS 液态黑玻璃，最大化或浅色窗口切回白色系
+Liquid glass clarity = 液态玻璃通透度
+Edge refraction depth = 边缘折射厚度
+Specular rim highlight = 边缘高光描边
+Light/dark transition = 黑白切换过渡时长
