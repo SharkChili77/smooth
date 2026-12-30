@@ -246,6 +246,29 @@ pub fn monitor_of(h: isize) -> isize {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// The app itself, or an owned dialog, can receive the keyboard after a switch.
+pub fn switch_has_focus(h: isize) -> bool {
+    let front = foreground();
+    if front == 0 || (front != h && root_owner(front) != root_owner(h)) || is_minimized(front) {
+        return false;
+    }
+    unsafe {
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(0, &mut info).is_ok() && !info.hwndFocus.is_invalid()
+    }
+}
+/// Use the shell's switch operation to finish an asynchronous restore or a move
+/// to the foreground that Windows did not complete during the first attempt.
+pub fn finish_switch_focus(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        if IsWindow(Some(w)).as_bool() {
+            let front = GetForegroundWindow();
+            let ready = !front.is_invalid() && (id(front) == h || root_owner(id(front)) == root_owner(h));
+            SwitchToThisWindow(if ready { front } else { w }, true);
+        }
+    }
+}
 /// Does the program in front show a menu? `known` are the windows on the taskbar, which are none.
 pub fn menu_of(process: u32, known: impl Fn(isize) -> bool) -> bool {
     let h = foreground();
@@ -475,6 +498,66 @@ pub fn frame_rect(h: isize) -> Option<Rect> {
         (out.w > 1.0 && out.h > 1.0).then_some(out)
     }
 }
+/// Subtract the frames in front of an Alt+Tab target. Keep disjoint rectangles
+/// so two snapped windows can jointly cover a maximized one.
+fn subtract_frame(area: Rect, cover: Rect, out: &mut Vec<Rect>) {
+    let left = area.x.max(cover.x);
+    let right = area.right().min(cover.right());
+    let top = area.y.max(cover.y);
+    let bottom = area.bottom().min(cover.bottom());
+    if left >= right || top >= bottom {
+        out.push(area);
+        return;
+    }
+    let pieces = [
+        rect(area.x, area.y, area.w, top - area.y),
+        rect(area.x, bottom, area.w, area.bottom() - bottom),
+        rect(area.x, top, left - area.x, bottom - top),
+        rect(right, top, area.right() - right, bottom - top),
+    ];
+    out.extend(pieces.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0));
+}
+
+/// Only app windows count. Smooth's own switcher can still cover the target
+/// while it fades out. Ignore resize borders and off-screen frame overhang.
+pub fn exposed_for_switch(target: isize, frame: Rect, apps: &[Win]) -> bool {
+    let w = hwnd(target);
+    if cloaked(w) || is_minimized(target) {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        return false;
+    }
+    let work = from(info.rcWork);
+    let x = frame.x.max(work.x);
+    let y = frame.y.max(work.y);
+    let visible = rect(x, y, frame.right().min(work.right()) - x, frame.bottom().min(work.bottom()) - y);
+    if visible.w <= 0.0 || visible.h <= 0.0 {
+        return false;
+    }
+    let mut remaining = vec![visible];
+    let mut next = Vec::new();
+    for above in all() {
+        if above == w {
+            return remaining.iter().any(|r| r.w > 3.0 && r.h > 3.0);
+        }
+        if !apps.iter().any(|app| app.hwnd == id(above)) || cloaked(above) {
+            continue;
+        }
+        let Some(cover) = frame_rect(id(above)) else { continue };
+        for area in remaining.drain(..) {
+            subtract_frame(area, cover, &mut next);
+        }
+        if next.is_empty() {
+            return false;
+        }
+        std::mem::swap(&mut next, &mut remaining);
+    }
+    false
+}
+
 /// Where a minimized window will appear when restored, and on which monitor.
 pub fn restore_rect(h: isize) -> Option<(Rect, isize)> {
     unsafe {
@@ -931,6 +1014,8 @@ pub fn hide_bubble(h: isize) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    CaptionPress(isize),
+    CaptureEnd(isize),
     /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
     List,
     /// A window started minimizing.
@@ -1020,6 +1105,25 @@ pub fn watch(post: Post<Change>) {
                 follow(h);
                 Change::Foreground
             }
+            EVENT_SYSTEM_CAPTURESTART => {
+                let w = unsafe { GetAncestor(h, GA_ROOT) };
+                if w != unsafe { GetForegroundWindow() } {
+                    return;
+                }
+                let (x, y) = crate::util::cursor();
+                let r = match frame_rect(id(w)) { Some(r) => r, None => return };
+                if y as f32 > r.y + 100.0 || (x as f32) < r.right() - 400.0 {
+                    return;
+                }
+                let pt = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
+                let mut hit = 0;
+                unsafe { SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), pt, SMTO_ABORTIFHUNG, 20, Some(&mut hit)); }
+                if hit != HTMINBUTTON as usize {
+                    return;
+                }
+                Change::CaptionPress(id(w))
+            }
+            EVENT_SYSTEM_CAPTUREEND => Change::CaptureEnd(id(unsafe { GetAncestor(h, GA_ROOT) })),
             EVENT_SYSTEM_MINIMIZESTART => Change::Minimized(id(h)),
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => Change::List,
@@ -1098,6 +1202,7 @@ pub fn watch(post: Post<Change>) {
         for (a, b) in [
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
@@ -1144,6 +1249,21 @@ pub fn says(exe: &str, what: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_target_shows_around_a_float_but_not_behind_two_tiles() {
+        let work = rect(-1920.0, 0.0, 1920.0, 1040.0);
+        let mut pieces = Vec::new();
+        subtract_frame(work, rect(-1320.0, 240.0, 720.0, 520.0), &mut pieces);
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(pieces.iter().map(|r| r.w * r.h).sum::<f32>(), work.w * work.h - 720.0 * 520.0);
+        pieces.clear();
+        subtract_frame(work, rect(-1920.0, 0.0, 960.0, 1040.0), &mut pieces);
+        assert_eq!(pieces.len(), 1);
+        let mut remaining = Vec::new();
+        subtract_frame(pieces[0], rect(-960.0, 0.0, 960.0, 1040.0), &mut remaining);
+        assert!(remaining.is_empty());
+    }
 
     #[test]
     fn a_banner_is_wider_than_the_notification_centre() {

@@ -1421,38 +1421,61 @@ fn build_window_glass(
     snap: Option<&Rc<Bitmap>>,
     icon: Option<&Rc<Bitmap>>,
     title: &str,
-    from: Rect,
-    to: Rect,
-    incoming: bool,
-    retract_time: Duration,
-) -> Result<(Glass, Layer)> {
+    win_rect: Rect,
+    dock_rect: Rect,
+) -> Result<(Glass, Layer, [Shape; 2])> {
     let glass = Glass::new(cx.gfx, overlay)?;
-    glass.style(style, &cx.st.pal)?;
+    if snap.is_none() {
+        glass.style(style, &cx.st.pal)?;
+    } else {
+        // An extra rim, shadow and glass reflection flash when the real frame takes over.
+        glass.bare(true, Duration::ZERO)?;
+    }
     glass.set_anchor(0.5, 0.5)?;
     let layer = cx.gfx.layer()?;
-    let win_rect = if incoming { to } else { from };
     paint_window_preview(cx, &layer, snap, icon, title, win_rect, 0)?;
     glass.content.Children()?.InsertAtTop(&layer.visual)?;
     glass.stretch_layer(&layer.visual.cast()?)?;
-    let win_radius = 12.0 * cx.scale;
-    let icon_shape = |r: Rect| Shape { rect: px(r, cx.scale), radius: (r.h / 2.0) * cx.scale };
-    let win_shape = |r: Rect| Shape { rect: px(r, cx.scale), radius: win_radius };
-    if incoming {
-        glass.peel_in(icon_shape(from), win_shape(to), cx.motion.peel(), cx.motion.content_in())?;
-    } else {
-        glass.move_to(win_shape(from), None)?;
-        glass.show()?;
-        glass.peel_out(icon_shape(to), cx.motion.retract_peel(), retract_time)?;
-    }
-    Ok((glass, layer))
+    let win = px(win_rect, cx.scale);
+    let icon = px(dock_rect, cx.scale);
+    let k = (icon.w / win.w.max(1.0)).min(icon.h / win.h.max(1.0)).clamp(0.01, 1.0);
+    let small = Shape { rect: icon.center(win.w * k, win.h * k), radius: 4.0 * cx.scale };
+    let full = Shape { rect: win, radius: 8.0 * cx.scale };
+    Ok((glass, layer, [small, full]))
 }
 
-/// A temporary GPU visual animating an app window peeling out of or shrinking back into its dock icon.
+/// A Dock click and an Alt+Tab switch use the same reversible snapshot.
 pub struct WindowFlight {
     pub glass: Glass,
+    ends: [Shape; 2],
+    glide: Glide,
     _layer: Layer,
     pub hwnd: isize,
     pub fading: bool,
+}
+
+/// Estimate remaining travel for timing only. The compositor owns the actual
+/// position, bounds, corner radius and opacity, even across repeated reversals.
+#[derive(Clone, Copy)]
+struct Glide {
+    incoming: bool,
+    start: f32,
+    at: Instant,
+    time: Duration,
+}
+
+impl Glide {
+    fn reversed(self, now: Instant, full_time: Duration) -> Self {
+        let t = (now.saturating_duration_since(self.at).as_secs_f32() / self.time.as_secs_f32()).min(1.0);
+        let start = if self.incoming {
+            1.0 - (1.0 - self.start) * (1.0 - t).powi(3)
+        } else {
+            self.start * (1.0 - t * t * (3.0 - 2.0 * t))
+        };
+        let fraction = if self.incoming { start } else { 1.0 - start };
+        let time = full_time.mul_f32(fraction).max(Duration::from_millis(55));
+        Self { incoming: !self.incoming, start, at: now, time }
+    }
 }
 
 impl WindowFlight {
@@ -1465,51 +1488,55 @@ impl WindowFlight {
         snap: Option<&Rc<Bitmap>>,
         icon: Option<&Rc<Bitmap>>,
         title: &str,
-        from: Rect,
-        to: Rect,
-        restoring: bool,
-    ) -> Result<WindowFlight> {
-        let time = cx.motion.window_fade().max(Duration::from_millis(150));
-        let (glass, layer) = build_window_glass(cx, style, overlay, snap, icon, title, from, to, restoring, time)?;
-        Ok(WindowFlight { glass, _layer: layer, hwnd, fading: !restoring })
-    }
-    pub fn fade_out(&mut self, time: Duration) {
-        if !self.fading {
-            self.fading = true;
-            let _ = self.glass.fade_out(time);
-        }
-    }
-    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        self.glass.tick(now).ok().flatten()
-    }
-}
-
-/// A card-like GPU visual peeling an Alt+Tab target window up from the bottom bar and retracting the outgoing one back down.
-pub struct SwitchSlide {
-    pub glass: Glass,
-    _layer: Layer,
-    pub hwnd: isize,
-    pub fading: bool,
-}
-
-impl SwitchSlide {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        cx: &Cx,
-        style: &GlassStyle,
-        overlay: (f32, f32),
-        hwnd: isize,
-        snap: Option<&Rc<Bitmap>>,
-        icon: Option<&Rc<Bitmap>>,
-        title: &str,
         win_rect: Rect,
         dock_rect: Rect,
         incoming: bool,
-    ) -> Result<SwitchSlide> {
-        let (from, to) = if incoming { (dock_rect, win_rect) } else { (win_rect, dock_rect) };
-        let time = Duration::from_millis((cx.st.cfg.look.switch_fade_ms as u64).clamp(140, 360));
-        let (glass, layer) = build_window_glass(cx, style, overlay, snap, icon, title, from, to, incoming, time)?;
-        Ok(SwitchSlide { glass, _layer: layer, hwnd, fading: !incoming })
+        time: Duration,
+        hold: Duration,
+    ) -> Result<Self> {
+        let (glass, layer, ends) = build_window_glass(cx, style, overlay, snap, icon, title, win_rect, dock_rect)?;
+        glass.window_glide(Some(ends[!incoming as usize]), ends[incoming as usize], incoming, time, hold)?;
+        let glide = Glide { incoming, start: if incoming { 0.0 } else { 1.0 }, at: Instant::now() + hold, time };
+        Ok(Self { glass, ends, glide, _layer: layer, hwnd, fading: !incoming })
+    }
+    pub fn caption(cx: &Cx, style: &GlassStyle, size: (f32, f32), hwnd: isize, snap: &Rc<Bitmap>, win: Rect, dock: Rect) -> Result<Self> {
+        let (glass, layer, ends) = build_window_glass(cx, style, size, Some(snap), None, "", win, dock)?;
+        glass.move_to(ends[1], None)?;
+        glass.show()?;
+        let glide = Glide { incoming: false, start: 1.0, at: Instant::now(), time: cx.motion.window_fade().max(Duration::from_millis(150)) };
+        Ok(Self { glass, ends, glide, _layer: layer, hwnd, fading: false })
+    }
+    pub fn shrink_caption(&mut self) -> Result<()> {
+        self.glass.window_glide(Some(self.ends[1]), self.ends[0], false, self.glide.time, Duration::ZERO)?;
+        self.glide.at = Instant::now();
+        self.fading = true;
+        Ok(())
+    }
+    pub fn reverse_dock(&mut self, full: Duration) -> Result<(bool, Duration)> {
+        let restoring = !self.glide.incoming;
+        if !restoring && self.fading {
+            // The real frame is already underneath the fading snapshot. Take
+            // over at full opacity before asking Windows to minimize it again.
+            self.glass.window_glide(Some(self.ends[1]), self.ends[0], false, full, Duration::ZERO)?;
+            self.glide = Glide { incoming: false, start: 1.0, at: Instant::now(), time: full };
+            return Ok((false, full));
+        }
+        let time = self.reverse(full)?;
+        Ok((restoring, time))
+    }
+    pub fn redirect(&mut self, incoming: bool, full_time: Duration) -> Result<Option<Duration>> {
+        // Once cross-fading, the real window is already at full size.
+        if self.glide.incoming == incoming || (self.glide.incoming && self.fading) {
+            return Ok(None);
+        }
+        self.reverse(full_time).map(Some)
+    }
+    fn reverse(&mut self, full_time: Duration) -> Result<Duration> {
+        let next = self.glide.reversed(Instant::now(), full_time);
+        self.glass.window_glide(None, self.ends[next.incoming as usize], next.incoming, next.time, Duration::ZERO)?;
+        self.glide = next;
+        self.fading = !next.incoming;
+        Ok(next.time)
     }
     pub fn fade_out(&mut self, time: Duration) {
         if !self.fading {
@@ -1532,6 +1559,38 @@ fn hover_neighbors(a: Rect, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dock_clicks_reverse_in_place_without_restarting_the_full_duration() {
+        let now = Instant::now();
+        let full = Duration::from_millis(200);
+        let down = Glide { incoming: false, start: 1.0, at: now, time: full };
+        let up = down.reversed(now + full / 2, full);
+        assert!(up.incoming);
+        assert!(up.time.abs_diff(full / 2) < Duration::from_micros(1));
+        let back = up.reversed(up.at + up.time / 2, full);
+        assert!(!back.incoming);
+        assert_eq!(back.start, 0.9375);
+        assert!(back.time < full);
+        let again = back.reversed(back.at + back.time / 2, full);
+        assert!(again.incoming);
+        assert!(again.start > 0.0 && again.start < back.start);
+    }
+    #[test]
+    fn switch_glide_can_reverse_during_hold_and_again_mid_flight() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let out = Glide { incoming: false, start: 1.0, at: now + ms(24), time: ms(240) };
+        let early = out.reversed(now, ms(320));
+        assert!(early.incoming && early.start == 1.0);
+        assert_eq!(early.time, ms(55));
+        let back = out.reversed(now + ms(144), ms(320));
+        assert!(back.incoming && back.start == 0.5);
+        assert!(back.time > ms(55) && back.time < ms(240));
+        let again = back.reversed(back.at + back.time / 2, ms(320));
+        assert!(!again.incoming && again.start > back.start && again.start < 1.0);
+        assert_eq!(again.reversed(again.at + again.time, ms(320)).start, 0.0);
+    }
+
     #[test]
     fn tray_hover_slides_in_both_directions_at_110_dpi() {
         let [a, b, c] = [5.0, 37.0, 69.0].map(|x| px(rect(x, 0.0, 32.0, 32.0), 110.0 / 96.0));

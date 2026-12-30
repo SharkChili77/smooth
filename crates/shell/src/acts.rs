@@ -820,6 +820,13 @@ impl App {
     }
     /// The same for some windows, front to back, and the picture they share.
     fn turn_to(&mut self, id: &str, w: &[isize], monitor: isize, from: Rect) {
+        if let [h] = w {
+            if let Some(restoring) = self.reverse_dock_flight(*h) {
+                self.close(false);
+                self.poke(id, if restoring { Poke::Hop(STEP) } else { Poke::Dip });
+                return;
+            }
+        }
         let front = w.iter().position(|h| *h == self.st.active);
         let away = front.is_some_and(|i| wins::minimized(w[i]));
         match front.filter(|_| !away) {

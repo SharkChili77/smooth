@@ -684,6 +684,20 @@ impl App {
             self.grab = Grab::Beside;
             return;
         }
+        // The switcher can be in front without owning foreground mouse capture.
+        // Commit a preview as soon as it is pressed, independently of hover and
+        // the generic press/release tracking used by the Dock.
+        if self.panel() == Some(&What::Switcher) && button == Button::Left {
+            if let Some((Slot::Sheet, Some(place))) = hit {
+                if let Some((spot, _)) = self.screens[n].spot(Slot::Sheet, place) {
+                    if let Act::Window(target) = spot.act {
+                        self.end_switch(false);
+                        self.complete_switch(Some(target));
+                        return;
+                    }
+                }
+            }
+        }
         let opened = self.opened.take().filter(|_| button == Button::Left && !self.soft && self.panel().is_some());
         let spot = hit.and_then(|(slot, place)| self.screens[n].spot(slot, place?));
         if opened.is_some_and(|(from, when)| clicked_again(from, self.pointer(), when.elapsed(), spot.is_none())) {
@@ -2014,11 +2028,11 @@ impl App {
     /// Gather the windows to choose from. `same`: only those of the app in front.
     fn begin_switch(&mut self, back: bool, same: bool) {
         use smooth_core::tasks::{begin, by_use, nearby};
-        let resumed = self.flush_pending_switch();
         self.windows();
+        // Advance the selection without forcing an unfinished window to the front.
+        let resumed = self.switch_target();
         if let Some(pending_h) = resumed {
-            if self.st.wins.iter().any(|w| w.hwnd == pending_h) && self.st.active != pending_h {
-                self.st.active = pending_h;
+            if self.st.wins.iter().any(|w| w.hwnd == pending_h) {
                 self.note_active(pending_h);
             }
         }
@@ -2034,7 +2048,7 @@ impl App {
         } else if st.cfg.switcher.this_screen {
             list = nearby(list, |h| st.wins.iter().any(|w| w.hwnd == h && w.monitor == self.switch_on));
         }
-        let minimized = list.first().is_some_and(|h| wins::minimized(*h));
+        let minimized = list.first().is_some_and(|h| Some(*h) != resumed && wins::minimized(*h));
         st.selected = begin(&list, &self.recent, minimized, back);
         st.switch = list.clone();
         self.switch_all = list;

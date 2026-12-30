@@ -545,6 +545,51 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, Some(0.968), 1.0, Some(on), Duration::ZERO)
     }
+    /// A window snapshot must meet the real frame without overshoot. Use the
+    /// same clock and monotone curve for position, size and clipping radius.
+    pub fn window_glide(&self, from: Option<Shape>, to: Shape, incoming: bool, time: Duration, hold: Duration) -> Result<()> {
+        // On reversal, leave the running properties alone. Without a first keyframe
+        // Composition starts at the presented value, including between UI ticks.
+        if from.is_some() {
+            self.move_to(to, None)?;
+            self.show()?;
+        } else {
+            self.visible.set(true);
+            self.fade_until.set(None);
+            self.root.SetIsVisible(true)?;
+        }
+        let c = &self.gfx.compositor;
+        let curve = if incoming {
+            c.CreateCubicBezierEasingFunction(Vector2 { X: 0.20, Y: 0.02 }, Vector2 { X: 0.18, Y: 1.0 })?
+        } else {
+            c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.32, Y: 1.0 })?
+        };
+        let start = from.map(|s| self.numbers(s));
+        for (i, (name, end)) in NAMES.into_iter().zip(self.numbers(to)).enumerate() {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            if let Some(start) = start {
+                a.InsertKeyFrame(0.0, start[i])?;
+            }
+            a.InsertKeyFrameWithEasingFunction(1.0, end, &curve)?;
+            a.SetDuration(span(time))?;
+            if !hold.is_zero() {
+                a.SetDelayTime(span(hold))?;
+                a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+            }
+            self.props.StartAnimation(name, &a)?;
+        }
+        if incoming {
+            fade(&self.root, from.map(|_| 0.0), 1.0, time.mul_f32(0.24), Duration::ZERO)
+        } else {
+            self.visible.set(false);
+            self.fade_until.set(Some(Instant::now() + hold + time));
+            if from.is_none() {
+                return fade_late(&self.root, 0.0, time, Duration::ZERO);
+            }
+            let tail = time.mul_f32(0.32);
+            fade(&self.root, Some(1.0), 0.0, tail, hold + time - tail)
+        }
+    }
     /// Peel and expand outward from a source capsule `from` to final card `to`.
     pub fn peel_in(&self, from: Shape, to: Shape, springs: PeelSprings, fade_time: Duration) -> Result<()> {
         if fade_time.is_zero() {

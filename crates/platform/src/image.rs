@@ -273,8 +273,8 @@ fn luma_rgb(r: u8, g: u8, b: u8) -> f32 {
     0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
 }
 
-/// Count contiguous bright seam rows (up to 4) at the bottom of `pixels` ending at `end_row`
-/// (exclusive) when `base_luma` is darker, catching non-client white hairline gaps.
+/// The last few rows may already show our own fill. Measure the exposed
+/// part of the border immediately above it, in physical pixels.
 fn bright_seam_rows(pixels: &Pixels, end_row: usize, base_luma: f32) -> i32 {
     if base_luma >= 200.0 || pixels.w == 0 || end_row == 0 {
         return 0;
@@ -282,7 +282,7 @@ fn bright_seam_rows(pixels: &Pixels, end_row: usize, base_luma: f32) -> i32 {
     let w = pixels.w as usize;
     let end = end_row.min(pixels.h as usize);
     let mut seam = 0_i32;
-    for row in (0..end).rev().take(4) {
+    for row in (0..end).rev().take(6) {
         let mut lumas = [0.0_f32; 5];
         for (i, slot) in lumas.iter_mut().enumerate() {
             let col = ((i * 2 + 1) * w / 10).min(w - 1);
@@ -321,8 +321,9 @@ pub fn edge_colors(source: isize, x: i32, work_bottom: i32, width: i32, previous
         };
         (fb, cb)
     };
-    let sample_y = frame_bottom.min(work_bottom) - 5;
-    let strip_h = (work_bottom - sample_y).clamp(1, 14);
+    // Sample above the maximum overlap, even after a seam has been covered.
+    let sample_y = frame_bottom.min(work_bottom) - 9;
+    let strip_h = (work_bottom - sample_y).clamp(1, 24);
     let strip = unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
@@ -380,9 +381,11 @@ pub fn edge_colors(source: isize, x: i32, work_bottom: i32, width: i32, previous
         frame_gap
     } else {
         let client_gap = (work_bottom - client_bottom).clamp(0, 4);
-        let end_row = (frame_bottom.min(work_bottom) - sample_y).clamp(0, strip.h as i32) as usize;
-        let bright = bright_seam_rows(&strip, end_row, base_luma);
-        (frame_gap + bright).max(client_gap).max(previous.map_or(0, |(_, s)| s)).clamp(0, 6)
+        let covered = previous.map_or(0, |(_, rows)| rows).max(frame_gap);
+        let end = (work_bottom - sample_y).clamp(0, strip.h as i32) as usize;
+        let exposed = end.saturating_sub(covered as usize);
+        let bright = bright_seam_rows(&strip, exposed, base_luma);
+        (covered + bright).max(client_gap).min(6)
     };
     Some((colors, seam))
 }
@@ -637,5 +640,14 @@ mod tests {
         let p = Pixels { w, h, bgra: dark };
         assert_eq!(bright_seam_rows(&p, h as usize, 18.0), 2);
         assert_eq!(bright_seam_rows(&p, h as usize, 240.0), 0);
+    }
+    #[test]
+    fn detects_seam_growth_above_an_existing_fill() {
+        let mut p = Pixels { w: 10, h: 9, bgra: vec![19; 10 * 9 * 4] };
+        // The bottom two rows are covered by the previous fill.
+        p.bgra[5 * 40..7 * 40].fill(245);
+        assert_eq!(bright_seam_rows(&p, 9, 19.0), 0);
+        assert_eq!(bright_seam_rows(&p, 7, 19.0), 2);
+        assert_eq!(bright_seam_rows(&p, 5, 19.0), 0);
     }
 }

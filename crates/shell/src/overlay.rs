@@ -2,7 +2,7 @@
 use crate::clips::Flight;
 use crate::layout;
 use crate::state::*;
-use crate::surface::{px, Cx, Place, Surface, SwitchSlide, WindowFlight};
+use crate::surface::{px, Cx, Place, Surface, WindowFlight};
 use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
@@ -258,8 +258,9 @@ pub struct Overlay {
     leaving: Vec<(Surface, Option<Carrier>)>,
     /// Active app-window peel-out / minimize flights.
     flights: Vec<WindowFlight>,
+    caption: Option<WindowFlight>,
     /// Horizontal slide visuals for Alt+Tab app transitions.
-    slides: Vec<SwitchSlide>,
+    slides: Vec<WindowFlight>,
     /// Drag previews fading out after a drop, and when to remove them.
     fading_drags: Vec<(ContainerVisual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
@@ -354,6 +355,7 @@ impl Overlay {
             target: None,
             leaving: vec![],
             flights: vec![],
+            caption: None,
             slides: vec![],
             fading_drags: vec![],
             shot_flight: None,
@@ -1541,6 +1543,27 @@ impl Overlay {
     pub fn vanish(&self, gone: bool) {
         win::visible(self.input, !gone);
     }
+    pub fn stage_caption(&mut self, st: &State, motion: Motion, h: isize, snap: &Rc<Bitmap>, r: Rect, dock: Rect) -> Result<()> {
+        let k = self.scale;
+        let win = rect((r.x - self.m.x as f32) / k, (r.y - self.m.y as f32) / k, r.w / k, r.h / k);
+        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: k, lens: &self.lens };
+        let size = (self.m.w as f32, self.m.h as f32);
+        let flight = WindowFlight::caption(&cx, &self.style, size, h, snap, win, dock)?;
+        self.panels.Children()?.InsertAtTop(&flight.glass.root)?;
+        self.caption = Some(flight);
+        Ok(())
+    }
+    pub fn caption_for(&self, h: isize) -> bool {
+        self.caption.as_ref().is_some_and(|f| f.hwnd == h)
+    }
+    pub fn end_caption(&mut self, minimize: bool) {
+        let Some(mut flight) = self.caption.take() else { return };
+        if minimize && flight.shrink_caption().is_ok() {
+            self.flights.push(flight);
+        } else {
+            let _ = self.panels.Children().and_then(|c| c.Remove(&flight.glass.root));
+        }
+    }
     /// Launch an app-window peel-out (restore) or shrink-back (minimize) visual flight.
     #[allow(clippy::too_many_arguments)]
     pub fn window_flight(
@@ -1554,9 +1577,9 @@ impl Overlay {
         win_screen_px: Rect,
         dock_local: Rect,
         restoring: bool,
-    ) {
+    ) -> bool {
         if motion.reduced {
-            return;
+            return false;
         }
         if let Some(i) = self.flights.iter().position(|f| f.hwnd == hwnd) {
             let old = self.flights.remove(i);
@@ -1568,14 +1591,33 @@ impl Overlay {
             win_screen_px.w / self.scale,
             win_screen_px.h / self.scale,
         );
-        let (from, to) = if restoring { (dock_local, win_local) } else { (win_local, dock_local) };
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = (self.m.w as f32, self.m.h as f32);
-        if let Ok(flight) = WindowFlight::new(&cx, &self.style, size, hwnd, snap, icon, title, from, to, restoring) {
-            let _ = self.panels.Children().and_then(|c| c.InsertAtTop(&flight.glass.root));
+        let time = motion.window_fade().max(Duration::from_millis(150));
+        if let Ok(flight) = WindowFlight::new(&cx, &self.style, size, hwnd, snap, icon, title, win_local, dock_local, restoring, time, Duration::ZERO) {
+            if self.panels.Children().and_then(|c| c.InsertAtTop(&flight.glass.root)).is_err() {
+                return false;
+            }
             self.flights.push(flight);
             if let Some((_, bar_s)) = self.bar.iter().find(|(_, bs)| bs.rect.contains(dock_local.cx(), dock_local.cy())) {
                 let _ = bar_s.glass.recoil(motion.bounce());
+            }
+            return true;
+        }
+        false
+    }
+    /// A second click follows the snapshot, even while Windows still reports
+    /// the real window as minimized in both directions.
+    pub fn reverse_flight(&mut self, hwnd: isize, motion: Motion) -> Option<(bool, Duration)> {
+        let i = self.flights.iter().position(|f| f.hwnd == hwnd)?;
+        let flight = &mut self.flights[i];
+        let full = motion.window_fade().max(Duration::from_millis(150));
+        match flight.reverse_dock(full) {
+            Ok(result) => Some(result),
+            Err(_) => {
+                let old = self.flights.remove(i);
+                let _ = self.panels.Children().and_then(|c| c.Remove(&old.glass.root));
+                None
             }
         }
     }
@@ -1587,6 +1629,30 @@ impl Overlay {
                 f.fade_out(fade);
             }
         }
+    }
+    pub fn switching_windows(&self) -> bool {
+        !self.slides.is_empty()
+    }
+    /// Keep both layers of an interrupted switch. Only the new target travels up.
+    pub fn redirect_switch(&mut self, target: isize, total: Duration) -> Option<Duration> {
+        let mut handoff = None;
+        self.slides.retain_mut(|slide| {
+            let incoming = slide.hwnd == target;
+            let full = total.mul_f32(if incoming { 0.80 } else { 0.72 });
+            match slide.redirect(incoming, full) {
+                Ok(time) => {
+                    if incoming {
+                        handoff = time;
+                    }
+                    true
+                }
+                Err(_) => {
+                    let _ = self.panels.Children().and_then(|c| c.Remove(&slide.glass.root));
+                    false
+                }
+            }
+        });
+        handoff
     }
     /// Launch a card-like bottom Dock peel-out (incoming) or peel-back (outgoing) visual for Alt+Tab app switching.
     #[allow(clippy::too_many_arguments)]
@@ -1600,13 +1666,13 @@ impl Overlay {
         title: &str,
         win_screen_px: Rect,
         incoming: bool,
-    ) {
-        if motion.reduced {
-            return;
-        }
-        if let Some(i) = self.slides.iter().position(|s| s.hwnd == hwnd && s.fading == !incoming) {
+    ) -> Option<Duration> {
+        if let Some(i) = self.slides.iter().position(|s| s.hwnd == hwnd) {
             let old = self.slides.remove(i);
             let _ = self.panels.Children().and_then(|c| c.Remove(&old.glass.root));
+        }
+        if motion.reduced || snap.is_none() {
+            return None;
         }
         let win_local = rect(
             (win_screen_px.x - self.m.x as f32) / self.scale,
@@ -1626,10 +1692,14 @@ impl Overlay {
             .unwrap_or_else(|| rect(win_local.cx() - 22.0, fallback_y, 44.0, 40.0));
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = (self.m.w as f32, self.m.h as f32);
-        if let Ok(slide) = SwitchSlide::new(&cx, &self.style, size, hwnd, snap, icon, title, win_local, dock_local, incoming) {
-            let _ = self.panels.Children().and_then(|c| c.InsertAtTop(&slide.glass.root));
-            self.slides.push(slide);
-        }
+        let total = Duration::from_millis((st.cfg.look.switch_fade_ms as u64).clamp(140, 800));
+        // Leave the outgoing snapshot stationary for the first compositor frame.
+        let hold = if incoming { Duration::ZERO } else { Duration::from_millis(24) };
+        let time = total.mul_f32(if incoming { 0.80 } else { 0.72 });
+        let slide = WindowFlight::new(&cx, &self.style, size, hwnd, snap, icon, title, win_local, dock_local, incoming, time, hold).ok()?;
+        self.panels.Children().and_then(|c| c.InsertAtTop(&slide.glass.root)).ok()?;
+        self.slides.push(slide);
+        Some(if incoming { time } else { hold })
     }
     /// Cross-fade an incoming Alt+Tab slide into the activated window.
     pub fn finish_switch_slide(&mut self, hwnd: isize, motion: Motion) {
@@ -1655,6 +1725,7 @@ impl Overlay {
             || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
             || !self.leaving.is_empty()
             || !self.flights.is_empty()
+            || self.caption.is_some()
             || !self.slides.is_empty()
             || !self.fading_drags.is_empty()
             || self.shot_flight.is_some()

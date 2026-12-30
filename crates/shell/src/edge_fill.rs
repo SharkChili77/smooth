@@ -93,7 +93,7 @@ impl EdgeFill {
                 .recent
                 .iter()
                 .find(|(id, _, _)| *id == window)
-                .map(|(_, palette, seam)| (*palette, if source == Some(window) { self.seam.max(*seam) } else { *seam }));
+                .map(|(_, palette, seam)| (*palette, *seam));
             let switching = source != self.source && self.expanded;
             let sampled = if switching {
                 previous
