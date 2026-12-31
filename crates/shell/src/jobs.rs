@@ -589,17 +589,24 @@ pub fn limits(link: &Link, cfg: &Ai, by: Audience) {
             (Who::Codex, cfg.codex && cfg.ask_codex, seen("codex")),
             (Who::Antigravity, cfg.antigravity, seen("antigravity")),
         ];
-        // Nobody waits for the answers.
+        // Nobody waits for the answers, and each CLI runs independently so one slow tool never blocks another.
         link.send(Msg::Limits(all, found));
-        let mut new = false;
-        for (who, wanted, seen) in asks {
-            if wanted {
-                new |= ask::ask(who, seen, by);
-            } else {
-                ask::forget(who);
+        let new = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let new = &new;
+            for (who, wanted, seen) in asks {
+                if wanted {
+                    s.spawn(move || {
+                        if ask::ask(who, seen, by) {
+                            new.store(true, SeqCst);
+                        }
+                    });
+                } else {
+                    ask::forget(who);
+                }
             }
-        }
-        if new {
+        });
+        if new.load(SeqCst) {
             link.send(Msg::MoreLimits);
         }
     });
@@ -630,7 +637,7 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
         }
     }
     if cfg.antigravity {
-        all.extend(ask::known(Who::Antigravity).0);
+        all.extend(ask::known(Who::Antigravity).0.or_else(ask::cached_antigravity));
     }
     let files = os::agents::limits(cfg.t3);
     let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|t| usage::t3(t)).collect();

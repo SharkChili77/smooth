@@ -433,6 +433,7 @@ pub struct App {
     /// Whether the visible desktop/background behind the dock currently looks dark.
     desktop_dark: bool,
     luma_at: Instant,
+    limits_retries: u8,
     quit: bool,
 }
 
@@ -603,6 +604,7 @@ impl App {
             suppressed_transitions: HashSet::new(),
             desktop_dark: true,
             luma_at: Instant::now(),
+            limits_retries: 0,
             quit: false,
         };
         a.tidy();
@@ -2036,6 +2038,16 @@ impl App {
                     self.dirty |= topic::LIMITS;
                 }
                 self.limits();
+                let waiting_antigravity = self.st.cfg.ai.antigravity
+                    && matches!(self.st.found.asked[crate::ask::Who::Antigravity as usize], crate::ask::Outcome::Silent | crate::ask::Outcome::Nothing);
+                if waiting_antigravity {
+                    if self.limits_retries < 3 {
+                        self.limits_retries += 1;
+                        self.after(Tick::Limits, 16_000);
+                    }
+                } else {
+                    self.limits_retries = 0;
+                }
             }
             // Not at once, as many write in pieces.
             Msg::MoreLimits => self.after(Tick::Limits, 1000),
@@ -4142,6 +4154,7 @@ impl App {
             self.after(Tick::Agents, 0);
         }
         if was.ai != now.ai {
+            self.limits_retries = 0;
             self.watch_sources();
             self.after(Tick::Limits, 0);
         }

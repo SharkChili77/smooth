@@ -810,10 +810,15 @@ fn codex_asset(st: &State) -> Option<String> {
 fn antigravity_exe() -> Option<&'static str> {
     static EXE: OnceLock<Option<String>> = OnceLock::new();
     EXE.get_or_init(|| {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|d| std::path::PathBuf::from(d).join(r"Programs\antigravity\Antigravity.exe"))
-            .filter(|p| p.is_file())
-            .map(|p| p.to_string_lossy().into_owned())
+        [
+            std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Programs")),
+            std::env::var_os("ProgramFiles").map(std::path::PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|b| [b.join(r"antigravity\Antigravity.exe"), b.join(r"Antigravity\Antigravity.exe")])
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
     })
     .as_deref()
 }

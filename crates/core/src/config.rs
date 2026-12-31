@@ -1194,7 +1194,7 @@ impl Default for General {
             calendar: Calendar::Gregorian,
             second_calendar: Calendar::Off,
             welcomed: false,
-            updates: true,
+            updates: false,
         }
     }
 }
@@ -1440,9 +1440,9 @@ impl Default for Ai {
             orca: false,
             sources: vec![],
             number: Number::Fullest,
-            both: false,
+            both: true,
             count: Count::Left,
-            detail: Detail::Rings,
+            detail: Detail::Icons,
             grouped: false,
             warn: true,
             accounts: BTreeMap::new(),

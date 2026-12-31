@@ -9,10 +9,16 @@ use std::time::Duration;
 
 /// They take one or two seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Antigravity CLI is a large desktop binary that can take longer on cold boot.
+const ANTIGRAVITY_PATIENCE: Duration = Duration::from_secs(45);
 /// Seconds between two questions, and the age at which numbers are worth a new one, while somebody looks at all of them.
 const AGAIN: i64 = 600;
 /// The same while they are only on the bar.
 const WATCH: i64 = 1800;
+/// Short backoff after a transient failure (for example, network or proxy still coming up at login).
+const RETRY_FAILURE: i64 = 15;
+const RETRY_MISSING_BAR: i64 = 300;
+const RETRY_MISSING_PANEL: i64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -59,11 +65,20 @@ impl Memory {
     /// Whether to ask now. `seen`: how old the newest numbers are, whoever they come from.
     fn due(&self, now: i64, seen: Option<i64>, by: Audience) -> bool {
         let within = |time: i64| [self.at, seen].into_iter().flatten().any(|t| (0..time).contains(&(now - t)));
+        let asked_within = |time: i64| self.at.is_some_and(|t| (0..time).contains(&(now - t)));
         self.outcome != Outcome::Spent
             && match by {
                 Audience::Nobody => false,
-                Audience::Bar => !within(WATCH),
-                Audience::Panel => !within(AGAIN),
+                Audience::Bar => match self.outcome {
+                    Outcome::Silent | Outcome::Nothing => !asked_within(RETRY_FAILURE),
+                    Outcome::Missing | Outcome::Old => !asked_within(RETRY_MISSING_BAR),
+                    Outcome::None | Outcome::Limits | Outcome::Spent => !within(WATCH),
+                },
+                Audience::Panel => match self.outcome {
+                    Outcome::Silent | Outcome::Nothing => !asked_within(RETRY_FAILURE),
+                    Outcome::Missing | Outcome::Old => !asked_within(RETRY_MISSING_PANEL),
+                    Outcome::None | Outcome::Limits | Outcome::Spent => !within(AGAIN),
+                },
             }
     }
     fn heard(&mut self, answer: Result<Report, Outcome>) {
@@ -90,6 +105,9 @@ pub fn forget(who: Who) {
     if m.outcome != Outcome::Spent {
         *m = Memory::NEW;
     }
+    if who == Who::Antigravity {
+        let _ = std::fs::remove_file(antigravity_cache_file());
+    }
 }
 /// Ask if it is time to, which takes a moment. `true` if there is something new to tell.
 pub fn ask(who: Who, seen: Option<i64>, by: Audience) -> bool {
@@ -105,7 +123,7 @@ pub fn ask(who: Who, seen: Option<i64>, by: Audience) -> bool {
     let answer = match who {
         Who::Claude => find_claude().and_then(|exe| claude(&exe, &util::data_dir(), PATIENCE)),
         Who::Codex => find_codex().ok_or(Outcome::Missing).and_then(|exe| codex(&exe, &util::data_dir(), PATIENCE)),
-        Who::Antigravity => find_antigravity().ok_or(Outcome::Missing).and_then(|exe| antigravity(&exe, &util::data_dir(), PATIENCE)),
+        Who::Antigravity => find_antigravity().ok_or(Outcome::Missing).and_then(|exe| antigravity(&exe, &util::data_dir(), ANTIGRAVITY_PATIENCE)),
     };
     MEMORY[who as usize].lock().unwrap().heard(answer);
     true
@@ -149,6 +167,20 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
     });
     done.ok().and(answer).ok_or(Outcome::Silent)
 }
+fn antigravity_cache_file() -> PathBuf {
+    util::data_dir().join("antigravity.json")
+}
+/// Last successful `agy usage --json` reading persisted across Smooth restarts.
+pub fn cached_antigravity() -> Option<Plan> {
+    let raw = std::fs::read_to_string(antigravity_cache_file()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let seen = v.get("seen")?.as_i64()?;
+    let json = v.get("json")?.as_str()?;
+    match usage::antigravity_report(json, seen) {
+        Report::Limits(p) => Some(p),
+        _ => None,
+    }
+}
 /// Antigravity CLI returns quota usage directly via `agy usage --json` without spending any turns.
 fn antigravity(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
     let mut all = String::new();
@@ -157,8 +189,14 @@ fn antigravity(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome
         all.push('\n');
         Next::Listen
     });
-    match (usage::antigravity_report(&all, util::now()), done) {
+    let report = usage::antigravity_report(&all, util::now());
+    match (report, done) {
         (Report::Nothing, Err(_) | Ok(false)) => Err(Outcome::Silent),
+        (Report::Limits(p), _) => {
+            let payload = serde_json::json!({ "seen": p.seen, "json": all }).to_string();
+            let _ = smooth_core::store::write_atomic(&antigravity_cache_file(), payload.as_bytes());
+            Ok(Report::Limits(p))
+        }
         (r, _) => Ok(r),
     }
 }
@@ -233,9 +271,24 @@ fn find_codex() -> Option<PathBuf> {
 }
 fn find_antigravity() -> Option<PathBuf> {
     let mut all = vec![];
-    all.extend(var("USERPROFILE").map(|h| h.join(r".gemini\bin\agy.exe")));
-    all.extend(commands().into_iter().map(|d| d.join("agy.exe")));
-    all.extend(var("LOCALAPPDATA").into_iter().flat_map(|l| [l.join(r"Programs\Antigravity\bin\agy.exe"), l.join(r"Programs\antigravity\resources\app\bin\agy.exe")]));
+    if let Some(h) = var("USERPROFILE") {
+        all.push(h.join(r".gemini\bin\agy.exe"));
+        all.push(h.join(r".gemini\bin\agy.cmd"));
+        all.push(h.join(r".antigravity\bin\agy.exe"));
+        all.push(h.join(r".antigravity\bin\agy.cmd"));
+    }
+    for d in commands() {
+        all.push(d.join("agy.exe"));
+        all.push(d.join("agy.cmd"));
+    }
+    for base in var("LOCALAPPDATA").into_iter().map(|l| l.join("Programs")).chain(var("ProgramFiles")) {
+        for sub in ["Antigravity", "antigravity"] {
+            all.push(base.join(sub).join(r"bin\agy.exe"));
+            all.push(base.join(sub).join(r"bin\agy.cmd"));
+            all.push(base.join(sub).join(r"resources\app\bin\agy.exe"));
+            all.push(base.join(sub).join(r"resources\app\bin\agy.cmd"));
+        }
+    }
     all.into_iter().find(|p| p.is_file())
 }
 fn below(dir: PathBuf, deep: u32, found: &mut Vec<PathBuf>) {
@@ -262,10 +315,15 @@ mod tests {
         assert!(due(None, Outcome::None, None, Audience::Bar) && due(None, Outcome::None, Some(4000), Audience::Panel));
         assert!(!due(None, Outcome::None, None, Audience::Nobody), "nobody sees it");
         assert!(!due(None, Outcome::None, Some(4500), Audience::Panel), "somebody else has just told");
-        // A failure waits as long as an answer does.
-        for o in [Outcome::Limits, Outcome::Missing, Outcome::Silent, Outcome::Nothing] {
-            assert!(!due(Some(4500), o, None, Audience::Panel) && due(Some(4400), o, None, Audience::Panel), "{o:?}");
+        assert!(!due(Some(4500), Outcome::Limits, None, Audience::Panel) && due(Some(4400), Outcome::Limits, None, Audience::Panel));
+        // Transient failures recover on a short backoff rather than locking out for 30 minutes.
+        for o in [Outcome::Silent, Outcome::Nothing] {
+            assert!(!due(Some(4990), o, None, Audience::Bar), "{o:?} holds briefly");
+            assert!(due(Some(4980), o, None, Audience::Bar), "{o:?} retries soon on the bar");
+            assert!(due(Some(4980), o, None, Audience::Panel), "{o:?} retries soon in the panel");
         }
+        assert!(!due(Some(4800), Outcome::Missing, None, Audience::Bar) && due(Some(4600), Outcome::Missing, None, Audience::Bar));
+        assert!(!due(Some(4950), Outcome::Missing, None, Audience::Panel) && due(Some(4900), Outcome::Missing, None, Audience::Panel));
         assert!(due(Some(3200), Outcome::Limits, None, Audience::Bar) && !due(Some(3201), Outcome::Limits, None, Audience::Bar), "every half hour on the bar");
         assert!(due(Some(9000), Outcome::Limits, Some(9000), Audience::Panel), "the clock was set back");
         assert!(!due(Some(0), Outcome::Spent, None, Audience::Panel), "never again");
