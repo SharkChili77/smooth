@@ -525,7 +525,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.antigravity", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.antigravity", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.tools", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -1431,6 +1431,26 @@ fn ai(l: &mut List) {
             };
             l.pick(&p.name, &sub, &[(tr("On the bar"), Showing::Bar), (tr("In the panel"), Showing::Panel), (tr("Hidden"), Showing::Hidden)].map(|(n, s)| (n, seat == s, to(s))));
         }
+    }
+    l.section(tr("Agent tool paths"));
+    let mut makers: Vec<String> = vec!["Claude".into(), "Codex".into(), "Antigravity".into()];
+    for p in &st.accounts {
+        if !makers.iter().any(|m| m.eq_ignore_ascii_case(&p.maker)) {
+            makers.push(p.maker.clone());
+        }
+    }
+    for maker in makers {
+        let key = super::bar::agent_key(&maker);
+        let path = cfg
+            .ai
+            .tools
+            .get(&key)
+            .filter(|t| super::bar::is_valid_agent_target(st, t))
+            .cloned()
+            .or_else(|| super::bar::discover_agent_tool(st, &maker));
+        let sub = path.as_deref().unwrap_or(tr("Not found yet"));
+        let title = maker.clone();
+        l.button(&title, sub, tr("Choose"), Act::ChooseAgentTool(maker));
     }
     l.section(tr("On the bar"));
     let all = details();

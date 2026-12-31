@@ -1029,3 +1029,6 @@ Icon fill = 图标填充
 Wk = 周
 Mo = 月
 Length = 时长
+Open {} = 打开 {}
+Agent tool paths = Agent 工具路径
+Not found yet = 暂未找到

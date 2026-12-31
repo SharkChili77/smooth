@@ -774,6 +774,11 @@ impl App {
                 self.close(false);
                 jobs::choose_tool(&self.link, t);
             }
+            Act::AgentTool(maker) => self.agent_tool(maker, at),
+            Act::ChooseAgentTool(maker) => {
+                self.close(false);
+                jobs::choose_agent_tool(&self.link, maker, false);
+            }
             Act::KeepSettings => {
                 self.close(false);
                 jobs::keep_settings(&self.link, self.st.cfg.clone());
@@ -945,6 +950,58 @@ impl App {
         self.close(false);
         self.poke(&self.st.icon_of(id, w), Poke::Hop(STEP));
         wins::activate(w);
+    }
+    /// Launches or activates the desktop/CLI tool for an AI service, auto-discovering and saving its path.
+    pub fn agent_tool(&mut self, maker: String, at: At) {
+        let key = crate::views::bar::agent_key(&maker);
+        let saved = self.st.cfg.ai.tools.get(&key).filter(|p| crate::views::bar::is_valid_agent_target(&self.st, p)).cloned();
+        let target = match saved {
+            Some(t) => Some(t),
+            None => {
+                let found = crate::views::bar::discover_agent_tool(&self.st, &maker);
+                if let Some(ref p) = found {
+                    let p = p.clone();
+                    self.set(move |c| {
+                        c.ai.tools.insert(key.clone(), p.clone());
+                    });
+                }
+                found
+            }
+        };
+        if let Some(target) = target {
+            self.open_agent_target(&target, at);
+        } else {
+            self.close(false);
+            jobs::choose_agent_tool(&self.link, maker, true);
+        }
+    }
+    pub fn open_agent_target(&mut self, target: &str, at: At) {
+        let open_wins: Vec<isize> = self
+            .st
+            .wins
+            .iter()
+            .filter(|w| {
+                w.aumid.eq_ignore_ascii_case(target)
+                    || w.exe.eq_ignore_ascii_case(target)
+                    || self.st.owner.get(&w.hwnd).is_some_and(|o| o.eq_ignore_ascii_case(target))
+            })
+            .map(|w| w.hwnd)
+            .collect();
+        if let Some(w) = smooth_core::tasks::to_show(&open_wins, self.st.active) {
+            self.close(false);
+            if wins::is_minimized(w) {
+                self.restore_window(w, at.from, at.monitor);
+            } else {
+                wins::activate(w);
+            }
+            return;
+        }
+        self.expect();
+        self.close(false);
+        let target = target.to_owned();
+        util::thread("launch", move || {
+            apps::launch(&target, false);
+        });
     }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();

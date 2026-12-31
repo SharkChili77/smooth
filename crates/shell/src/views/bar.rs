@@ -810,6 +810,32 @@ fn codex_asset(st: &State) -> Option<String> {
 fn antigravity_exe() -> Option<&'static str> {
     static EXE: OnceLock<Option<String>> = OnceLock::new();
     EXE.get_or_init(|| {
+        let from_reg = || {
+            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+            let list = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+            for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                for sub in smooth_platform::util::reg_keys(root, list) {
+                    let key = format!(r"{list}\{sub}");
+                    let Some(name) = smooth_platform::util::reg_text(root, &key, "DisplayName") else { continue };
+                    if !name.to_ascii_lowercase().starts_with("antigravity") {
+                        continue;
+                    }
+                    if let Some(icon) = smooth_platform::util::reg_text(root, &key, "DisplayIcon") {
+                        let path = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
+                        if std::path::Path::new(path).is_file() {
+                            return Some(path.to_owned());
+                        }
+                    }
+                    if let Some(loc) = smooth_platform::util::reg_text(root, &key, "InstallLocation") {
+                        let p = std::path::Path::new(loc.trim().trim_matches('"')).join("Antigravity.exe");
+                        if p.is_file() {
+                            return Some(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            None
+        };
         [
             std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Programs")),
             std::env::var_os("ProgramFiles").map(std::path::PathBuf::from),
@@ -819,8 +845,121 @@ fn antigravity_exe() -> Option<&'static str> {
         .flat_map(|b| [b.join(r"antigravity\Antigravity.exe"), b.join(r"Antigravity\Antigravity.exe")])
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
+        .or_else(from_reg)
     })
     .as_deref()
+}
+
+/// Canonical config key for `[ai.tools]`.
+pub fn agent_key(maker: &str) -> String {
+    maker.trim().to_ascii_lowercase()
+}
+
+/// Whether a saved tool path or AppUserModelId is still present on this PC.
+pub fn is_valid_agent_target(st: &State, target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if target.starts_with("shell:") {
+        return true;
+    }
+    if target.contains(":\\") || target.contains(":/") || target.starts_with("\\\\") {
+        return std::path::Path::new(target).is_file();
+    }
+    st.apps.is_empty() || st.apps.iter().any(|a| a.id.eq_ignore_ascii_case(target))
+}
+
+/// Discovers the best launchable desktop app or CLI path for an AI service (`maker`).
+pub fn discover_agent_tool(st: &State, maker: &str) -> Option<String> {
+    if maker.eq_ignore_ascii_case("Codex") {
+        return st
+            .apps
+            .iter()
+            .find(|a| a.id.to_ascii_lowercase().starts_with("openai.codex_") || a.name.eq_ignore_ascii_case("Codex"))
+            .map(|a| a.id.clone())
+            .or_else(|| {
+                st.wins.iter().find(|w| w.exe.to_ascii_lowercase().ends_with(r"\codex.exe")).map(|w| {
+                    if w.exe.to_ascii_lowercase().contains("windowsapps") && !w.aumid.is_empty() {
+                        w.aumid.clone()
+                    } else {
+                        w.exe.clone()
+                    }
+                })
+            })
+            .or_else(|| st.top.iter().find(|p| p.exe.to_ascii_lowercase().ends_with(r"\codex.exe")).map(|p| p.exe.clone()))
+            .or_else(|| crate::ask::find_codex().map(|p| p.to_string_lossy().into_owned()));
+    }
+    if maker.eq_ignore_ascii_case("Antigravity") || maker.eq_ignore_ascii_case("agy") {
+        return st
+            .wins
+            .iter()
+            .find(|w| w.exe.to_ascii_lowercase().ends_with(r"\antigravity.exe"))
+            .map(|w| w.exe.clone())
+            .or_else(|| st.top.iter().find(|p| p.exe.to_ascii_lowercase().ends_with(r"\antigravity.exe")).map(|p| p.exe.clone()))
+            .or_else(|| antigravity_exe().map(str::to_owned))
+            .or_else(|| {
+                st.apps
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case("Antigravity") || a.id.eq_ignore_ascii_case("electron.app.Antigravity"))
+                    .map(|a| a.id.clone())
+            })
+            .or_else(|| crate::ask::find_antigravity().map(|p| p.to_string_lossy().into_owned()));
+    }
+    if maker.eq_ignore_ascii_case("Claude") {
+        return st
+            .apps
+            .iter()
+            .find(|a| a.id.to_ascii_lowercase().starts_with("claude_") || a.name.eq_ignore_ascii_case("Claude"))
+            .map(|a| a.id.clone())
+            .or_else(|| {
+                st.wins
+                    .iter()
+                    .find(|w| {
+                        let low = w.exe.to_ascii_lowercase();
+                        low.ends_with(r"\claude.exe") && !low.contains("claude-code")
+                    })
+                    .map(|w| w.exe.clone())
+            })
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(std::path::PathBuf::from)
+                    .into_iter()
+                    .flat_map(|d| [d.join(r"AnthropicClaude\claude.exe"), d.join(r"Programs\claude\Claude.exe")])
+                    .find(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .or_else(|| crate::ask::find_claude().ok().map(|p| p.to_string_lossy().into_owned()));
+    }
+    if maker.eq_ignore_ascii_case("T3 Code") || maker.eq_ignore_ascii_case("T3") {
+        if let Some(a) = st.t3() {
+            return Some(a.id.clone());
+        }
+    }
+    st.apps
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(maker))
+        .or_else(|| st.apps.iter().find(|a| a.name.starts_with(maker) && !a.name.contains("++")))
+        .map(|a| a.id.clone())
+        .or_else(|| {
+            st.wins
+                .iter()
+                .find(|w| std::path::Path::new(&w.exe).file_stem().is_some_and(|s| s.eq_ignore_ascii_case(maker)))
+                .map(|w| w.exe.clone())
+        })
+        .or_else(|| {
+            let folder = maker.trim();
+            (!folder.is_empty()).then_some(())?;
+            [
+                std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Programs")),
+                std::env::var_os("ProgramFiles").map(std::path::PathBuf::from),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|b| b.join(folder).join(format!("{folder}.exe")))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+        })
 }
 
 /// Resolves the native desktop app/icon key for an AI service, avoiding unrelated lookalikes like `Codex++`.
@@ -950,6 +1089,10 @@ fn ai_icons_capsule(f: &mut Flow, st: &State, all: &[(&Plan, Vec<Window>)]) {
             f.add(26.0, |ui, r| {
                 let box_r = r.center(26.0, 26.0);
                 draw_filled_app_icon(ui, st, box_r, &maker, rem);
+                let label = tr("Open {}").replace("{}", &maker);
+                let s = ui.spot(box_r, &label, 8.0, Act::AgentTool(maker.clone()));
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+                s.tip = Some(label);
             });
             f.gap(2.0);
             for (wi, w) in windows.iter().take(2).enumerate() {
@@ -974,6 +1117,10 @@ fn ai_icons_capsule(f: &mut Flow, st: &State, all: &[(&Plan, Vec<Window>)]) {
         f.add(26.0, |ui, r| {
             let box_r = r.center(26.0, 26.0);
             draw_filled_app_icon(ui, st, box_r, &maker, rem);
+            let label = tr("Open {}").replace("{}", &maker);
+            let s = ui.spot(box_r, &label, 8.0, Act::AgentTool(maker.clone()));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.tip = Some(label);
         });
         f.step(6.0);
 
@@ -1268,10 +1415,17 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
                 let mark = if ringed { mark } else { 16.0 };
                 if ringed || marks {
+                    let maker = p.map(|p| p.maker.clone());
                     f.add(if ringed { size } else { mark }, |ui, r| {
                         limit_rings(ui, r, windows, (size - width) / 2.0, width, if quiet { c.dim } else { c.accent });
-                        if let Some(p) = p.filter(|_| marks) {
-                            super::marks::draw(ui.p, &p.maker, r.center(mark, mark), c.text);
+                        if let Some(m) = maker.as_deref().filter(|_| marks) {
+                            super::marks::draw(ui.p, m, r.center(mark, mark), c.text);
+                            if !quiet {
+                                let label = tr("Open {}").replace("{}", m);
+                                let s = ui.spot(r, &label, 12.0, Act::AgentTool(m.to_owned()));
+                                s.alt = Act::Open(What::Menu(Menu::Bar));
+                                s.tip = Some(label);
+                            }
                         }
                     });
                 }
@@ -2403,8 +2557,18 @@ mod tests {
         let horiz = size(&st, &sh, ctx, Island::Ai);
         assert_eq!(horiz.1, H);
         assert!(horiz.0 < 230.0, "compact two-account capsule width: {}", horiz.0);
+        assert_eq!(discover_agent_tool(&st, "Codex").as_deref(), Some("OpenAI.Codex_2p2nqsd0c76g0!App"));
+        assert!(is_valid_agent_target(&st, "OpenAI.Codex_2p2nqsd0c76g0!App"));
+
         st.cfg.bar.edge = Edge::Left;
         let upright = size(&st, &sh, ctx, Island::Ai);
         assert_eq!(upright.0, H);
+
+        st.cfg.bar.edge = Edge::Bottom;
+        let mut easel = crate::ui::tests::Easel::new();
+        let bar_out = easel.draw(&st, ctx, horiz, |ui| draw(ui, Island::Ai));
+        let icon_spot = bar_out.spots.iter().rfind(|s| matches!(&s.act, Act::AgentTool(m) if m == "Codex")).expect("codex icon spot");
+        assert!(bar_out.spots.iter().rfind(|s| s.r.contains(icon_spot.r.cx(), icon_spot.r.cy())).is_some_and(|s| matches!(&s.act, Act::AgentTool(_))));
+        assert!(bar_out.spots.iter().rfind(|s| s.r.contains(horiz.0 - 12.0, horiz.1 / 2.0)).is_some_and(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Ai)))));
     }
 }

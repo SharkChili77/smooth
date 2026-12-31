@@ -133,6 +133,7 @@ pub enum Msg {
     /// What is in the recycle bin now.
     Recycled(String),
     ChosenTool(Tool, String),
+    ChosenAgentTool(String, String, bool),
     /// The settings are in the file the user chose, or what went wrong.
     Kept(Result<(), String>),
     /// Settings from such a file; `None` if there are none in it.
@@ -838,6 +839,16 @@ pub fn choose_tool(link: &Link, t: Tool) {
     thread("tool", move || {
         if let Some(p) = crate::pick::program() {
             link.send(Msg::ChosenTool(t, p));
+        }
+    });
+}
+
+/// Let the user choose an executable for an AI agent icon.
+pub fn choose_agent_tool(link: &Link, maker: String, launch_after: bool) {
+    let link = link.clone();
+    thread("agent-tool", move || {
+        if let Some(p) = crate::pick::program() {
+            link.send(Msg::ChosenAgentTool(maker, p, launch_after));
         }
     });
 }

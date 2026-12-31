@@ -202,7 +202,7 @@ fn antigravity(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome
 }
 
 /// The newest Claude Code on this computer.
-fn find_claude() -> Result<PathBuf, Outcome> {
+pub fn find_claude() -> Result<PathBuf, Outcome> {
     newest(claude_places(), |p| {
         let says = |what| smooth_platform::wins::says(&p.to_string_lossy(), what);
         // The Claude app is called `claude.exe` too, and would open a window.
@@ -261,7 +261,7 @@ fn claude_places() -> Vec<PathBuf> {
     all
 }
 /// The Codex that was installed last. Its file does not say which version it is.
-fn find_codex() -> Option<PathBuf> {
+pub fn find_codex() -> Option<PathBuf> {
     let mut all: Vec<PathBuf> = commands().iter().map(|d| d.join("codex.exe")).filter(|p| p.is_file()).collect();
     // npm and the extensions keep one for each kind of processor, some folders down.
     for root in commands().iter().map(|d| d.join(r"node_modules\@openai")).chain(extensions("openai.chatgpt-").iter().map(|p| p.join("bin"))) {
@@ -269,7 +269,7 @@ fn find_codex() -> Option<PathBuf> {
     }
     all.into_iter().filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).max().map(|x| x.1)
 }
-fn find_antigravity() -> Option<PathBuf> {
+pub fn find_antigravity() -> Option<PathBuf> {
     let mut all = vec![];
     if let Some(h) = var("USERPROFILE") {
         all.push(h.join(r".gemini\bin\agy.exe"));

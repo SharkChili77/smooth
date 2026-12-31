@@ -1167,6 +1167,8 @@ pub struct Ai {
     pub warn: bool,
     /// By account. For the others see `usage::seats`.
     pub accounts: BTreeMap<String, Showing>,
+    /// Saved executable paths or app IDs used when clicking an AI agent icon.
+    pub tools: BTreeMap<String, String>,
 }
 
 impl General {
@@ -1446,6 +1448,7 @@ impl Default for Ai {
             grouped: false,
             warn: true,
             accounts: BTreeMap::new(),
+            tools: BTreeMap::new(),
         }
     }
 }

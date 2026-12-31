@@ -1932,6 +1932,7 @@ impl App {
                 }
                 st.apps = v;
                 self.mend_pins();
+                self.sync_agent_tools();
                 self.windows();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH;
@@ -2037,6 +2038,7 @@ impl App {
                     (st.accounts, st.found) = (accounts, found);
                     self.dirty |= topic::LIMITS;
                 }
+                self.sync_agent_tools();
                 self.limits();
                 let waiting_antigravity = self.st.cfg.ai.antigravity
                     && matches!(self.st.found.asked[crate::ask::Who::Antigravity as usize], crate::ask::Outcome::Silent | crate::ask::Outcome::Nothing);
@@ -2101,6 +2103,23 @@ impl App {
                 }
             }),
             Msg::ChosenTool(t, path) => self.set(move |c| *c.tools.slot(t) = path.clone()),
+            Msg::ChosenAgentTool(maker, path, launch_after) => {
+                let key = crate::views::bar::agent_key(&maker);
+                let p = path.clone();
+                self.set(move |c| {
+                    c.ai.tools.insert(key.clone(), p.clone());
+                });
+                if launch_after {
+                    let at = crate::acts::At {
+                        monitor: self.screens.first().map_or(0, |s| s.m.id),
+                        slot: crate::overlay::Slot::Pop,
+                        from: smooth_core::Rect::default(),
+                        x: 0.0,
+                        y: 0.0,
+                    };
+                    self.open_agent_target(&path, at);
+                }
+            }
             Msg::Kept(Ok(())) => self.say(tr("The settings are saved"), ""),
             Msg::Kept(Err(e)) => self.say(tr("That did not work"), &e),
             Msg::Loaded(None) => self.say(tr("That did not work"), tr("This file does not hold settings of Smooth")),
@@ -3823,6 +3842,28 @@ impl App {
         }
     }
     /// Say when a limit is nearly used up, and when it is back.
+    fn sync_agent_tools(&mut self) {
+        let mut discovered = vec![];
+        for p in &self.st.accounts {
+            let key = crate::views::bar::agent_key(&p.maker);
+            if key.is_empty() || discovered.iter().any(|(k, _)| k == &key) {
+                continue;
+            }
+            if self.st.cfg.ai.tools.get(&key).is_some_and(|t| crate::views::bar::is_valid_agent_target(&self.st, t)) {
+                continue;
+            }
+            if let Some(target) = crate::views::bar::discover_agent_tool(&self.st, &p.maker) {
+                discovered.push((key, target));
+            }
+        }
+        if !discovered.is_empty() {
+            self.set(move |c| {
+                for (k, v) in &discovered {
+                    c.ai.tools.insert(k.clone(), v.clone());
+                }
+            });
+        }
+    }
     fn limits(&mut self) {
         let now = util::now();
         let seats = usage::seats(&self.st.cfg.ai, &self.st.accounts);

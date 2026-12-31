@@ -350,6 +350,10 @@ pub enum Act {
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
+    /// Open or focus the desktop/CLI tool for an AI service (`maker` name).
+    AgentTool(String),
+    /// Choose a custom executable for an AI service (`maker` name).
+    ChooseAgentTool(String),
     NoteDismiss(u32),
     NotesDismiss(Vec<u32>),
     /// Show all notifications of a sender, or only the newest again.
