@@ -3,6 +3,24 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.3
+
+### 0.7.2 → 0.7.3 新增功能
+
+- 从资源管理器拖近隔空投送胶囊，它会吸附放大为水滴球。移开或取消会还原。松手后展开附近设备，单个或多个文件去重排队，点选设备才发送。
+- 支持双向收发。收到请求可接受或拒绝，收发进度在胶囊和详情页同步显示。记录移到二级页，可清空记录、再次选择设备发送，接收文件夹可以更改。
+- 有线联网时可常驻接收。手动恢复 Wi-Fi 或退出时归还网卡。守护进程和无线工具在后台运行，保留诊断日志。
+- Windows x64 隔空投送需要 Win64.zip 内的可选组件、RTL8852CE、匹配的 NekoDrop 3.8.5 运行时和系统已信任的代理驱动。首次安装服务需要同一账户确认一次管理员权限。Smooth 保持普通权限。已有兼容服务无需重装。
+- 应用内更新只更新 Smooth。首次使用请见[安装说明](https://github.com/SharkChili77/smooth/blob/v0.7.3/docs/airdrop.md)。ARM64 提供主程序，不含无线组件。尚未在全新系统验证安装、真实资源管理器拖放及 iPhone/iPad 双向传输。
+
+### New since 0.7.2
+
+- Drag files near the AirDrop capsule to expand it into a drop target. Move away or cancel to restore it. Drop to see nearby devices. Duplicate files are filtered and sending waits for your choice.
+- Send and receive files, accept or decline requests, and follow progress in the capsule or panel. Open History to review, clear or resend transfers. Choose where incoming files are saved.
+- Keep the receiver ready on Ethernet. Restore Wi-Fi manually or quit to return the adapter. Background processes avoid console windows and keep diagnostic logs.
+- Optional x64 AirDrop requires the Win64.zip package, an RTL8852CE, matching NekoDrop 3.8.5 runtime files and an already trusted proxy driver. Approve service installation once under your own administrator account. Smooth stays unelevated. Existing compatible services can stay installed.
+- The updater replaces Smooth only. See the [setup guide](https://github.com/SharkChili77/smooth/blob/v0.7.3/docs/airdrop.md) for first use. ARM64 gets the core app only. Fresh installation, live Explorer gestures and transfers with physical iPhones or iPads have not been verified for this build.
+
 ## 0.7.2
 
 ### New

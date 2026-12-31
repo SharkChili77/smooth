@@ -101,6 +101,7 @@ enum Goal {
     Pin(Option<String>),
     Open(String),
     Bin,
+    AirDrop,
 }
 
 /// A finger, and what it came down on.
@@ -2383,13 +2384,24 @@ impl App {
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].desktop_point(sx, sy);
                 self.dropping = true;
+                if !load.shareable() && self.st.airdrop.drag_image.take().is_some() {
+                    self.dirty |= topic::AIRDROP;
+                }
                 self.point(n, Some((x, y)));
-                drop::hint(self.goal(n, x, y, load).map(|g| match g {
+                let goal = self.goal(n, x, y, load);
+                let hover = (goal == Some(Goal::AirDrop)).then_some(self.screens[n].m.id);
+                drop::hint(goal.map(|g| match g {
                     Goal::Bin => Hint { does: Does::Move, text: tr("Recycle Bin").into() },
                     Goal::Pin(_) => Hint { does: Does::Link, text: tr("Pin to the bar").into() },
                     Goal::Open(id) => Hint { does: Does::Copy, text: tr("Open with {}").replace("{}", &self.st.app_name(&id)) },
+                    Goal::AirDrop => Hint { does: Does::Copy, text: crate::airdrop::t("隔空投送", "AirDrop").into() },
                 }));
-                let on_pill = load != Load::Other && matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
+                let hit = self.screens[n].hit(&self.st, x, y);
+                if std::mem::replace(&mut self.st.airdrop.drop_hover, hover) != hover {
+                    self.st.airdrop.drop_entry = (x, y);
+                    self.dirty |= crate::views::topic::AIRDROP;
+                }
+                let on_pill = load != Load::Other && matches!(hit, Some((Slot::Bar(Island::Pill), _)));
                 if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
                     (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
@@ -2399,6 +2411,10 @@ impl App {
                 self.cancel(Tick::Unhover);
             }
             None => {
+                drop::hint(None);
+                if self.st.airdrop.drop_hover.take().is_some() {
+                    self.dirty |= crate::views::topic::AIRDROP;
+                }
                 self.point(n, None);
                 self.dropping = false;
                 self.after(Tick::Unhover, 350)
@@ -2406,7 +2422,16 @@ impl App {
         }
     }
     fn goal(&self, n: usize, x: f32, y: f32, load: Load) -> Option<Goal> {
-        let (slot, place) = self.screens[n].hit(&self.st, x, y)?;
+        let screen = &self.screens[n];
+        let hit = screen.hit(&self.st, x, y);
+        if load.shareable() && self.modal_allows(Slot::Bar(Island::AirDrop)) {
+            match hit {
+                Some((Slot::Bar(Island::AirDrop), _)) => return Some(Goal::AirDrop),
+                None if screen.near_airdrop(&self.st, x, y) => return Some(Goal::AirDrop),
+                _ => {}
+            }
+        }
+        let (slot, place) = hit?;
         let files = matches!(load, Load::Files | Load::Programs);
         let on = place.and_then(|p| self.screens[n].spot(slot, p)).map(|s| &s.0.act);
         if files && matches!(on, Some(Act::Url(to)) if to == crate::views::bar::BIN) {
@@ -2433,11 +2458,27 @@ impl App {
     }
     pub fn dropped(&mut self, h: isize, load: Load, at: (i32, i32), files: Vec<String>, pictures: Vec<Vec<u8>>, text: Option<String>) {
         use smooth_core::stash::StashKind;
-        let goal = self.index(h).and_then(|n| {
+        let dropped_screen = self.index(h);
+        let goal = dropped_screen.and_then(|n| {
             let (x, y) = self.screens[n].desktop_point(at.0, at.1);
             self.goal(n, x, y, load)
         });
         self.dragged(h, load, None);
+        if self.st.airdrop.drag_image.take().is_some() { self.dirty |= topic::AIRDROP; }
+        if goal == Some(Goal::AirDrop) {
+            let send_files = if !files.is_empty() {
+                files
+            } else {
+                crate::airdrop::stage_pictures_to_temp(&pictures)
+            };
+            if !send_files.is_empty() {
+                let (monitor, from) = dropped_screen
+                    .map(|n| (self.screens[n].m.id, self.screens[n].island(Island::AirDrop)))
+                    .unwrap_or((0, None));
+                self.airdrop_drop(send_files, monitor, from);
+            }
+            return;
+        }
         match goal.filter(|_| !files.is_empty()) {
             Some(Goal::Bin) => return self.recycle(files),
             Some(Goal::Open(id)) => return self.open_files(id, files),
@@ -2446,7 +2487,7 @@ impl App {
                 util::thread("shortcuts", move || link.send(Msg::Dropped(files.iter().map(|f| apps::shortcut(f)).collect(), after)));
                 return self.later(Tick::Unhover, 350);
             }
-            None => {}
+            Some(Goal::AirDrop) | None => {}
         }
         if !files.is_empty() {
             self.keep(StashKind::Files(files));

@@ -606,6 +606,24 @@ pub fn visible(h: isize, on: bool) {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
+fn primary_down() -> bool {
+    unsafe {
+        let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(primary.0 as i32) < 0
+    }
+}
+
+/// Explorer can reuse a shell drag image without another window-show event.
+pub fn explorer_drag() -> Option<isize> {
+    if !primary_down() { return None; }
+    let h = unsafe { FindWindowW(w!("SysDragImage"), None).ok()? };
+    (unsafe { IsWindowVisible(h) }.as_bool() && smooth_platform::wins::explorer_image(h)).then(|| id(h))
+}
+
+pub fn drag_image_visible(h: isize) -> bool {
+    primary_down() && unsafe { IsWindowVisible(hwnd(h)) }.as_bool() && smooth_platform::wins::class(hwnd(h)) == "SysDragImage"
+}
+
 pub fn raise(h: isize) {
     // Both the visual and hit-test windows must stay below the selection surface.
     // Otherwise the live dock obscures the captured one and intercepts drag endpoints.

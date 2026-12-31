@@ -245,6 +245,8 @@ pub struct Overlay {
     strip: Option<Strip>,
     strip_tries: u8,
     pub bar: Vec<(Island, Surface)>,
+    /// Unexpanded bounds in monitor-local DIPs, never the animated shape.
+    airdrop_rest: Option<Rect>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
@@ -345,6 +347,7 @@ impl Overlay {
             strip: None,
             strip_tries: 0,
             bar: vec![],
+            airdrop_rest: None,
             carriers: vec![],
             pop: None,
             sheet: None,
@@ -761,6 +764,16 @@ impl Overlay {
                 *r = r.offset(x, y);
             }
         }
+        self.airdrop_rest = None;
+        let orb = st.airdrop.drop_hover == Some(self.m.id);
+        if !grown.is_some_and(|g| g.0 == Island::AirDrop) {
+            if let Some((_, r)) = places.iter_mut().find(|p| p.0 == Island::AirDrop) {
+                self.airdrop_rest = Some(*r);
+                if orb {
+                    *r = layout::drop_orb(edge, (self.ctx.w, self.ctx.h), *r, st.airdrop.drop_entry);
+                }
+            }
+        }
         // The point of a place that is closest to the edge.
         let grow = edge.anchor();
         let foot = |r: Rect| (r.x + r.w * grow.0, r.y + r.h * grow.1);
@@ -796,10 +809,14 @@ impl Overlay {
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     shut |= !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
                     let study_pop = *i == Island::Pill && st.cfg.look.capsule_peel && matches!(st.pill(self.m.id), Pill::StudyDone(_)) && s.rect.h <= views::bar::PILL_H + 1.0;
+                    let orb_visible = *i == Island::AirDrop && orb && what == What::Island(*i);
+                    let starts_orb = orb_visible && s.rect != *r;
+                    let settles = *i == Island::AirDrop && !orb && s.rect.w == s.rect.h && s.rect.w > views::bar::PILL_H && what == What::Island(*i);
                     // Growing swings a little, going back does not.
                     let spring = match panel {
                         _ if held || unseen => None,
-                        _ if study_pop || opens => motion.pop(),
+                        _ if study_pop || opens || orb_visible => motion.pop(),
+                        _ if settles => motion.retreat(),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
@@ -809,7 +826,7 @@ impl Overlay {
                         if study_pop {
                             s.glass.pop_bounce(motion.bounce())?;
                         }
-                        if opens || held {
+                        if opens || held || starts_orb {
                             s.glass.lift((0.0, 0.0), motion.feedback())?;
                             // Panels lie above the other islands.
                             if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
@@ -1198,6 +1215,22 @@ impl Overlay {
         (2.0 * self.scale).round().max(2.0) as i32
     }
 
+    /// Windows sends DragEnter only to the HWND under the pointer. Expose
+    /// this extra region for a shell drag, never for ordinary mouse input.
+    fn drop_zone(&self, st: &State) -> Option<Rect> {
+        if !self.side.shows(Island::AirDrop) || self.kept_off || self.covers || self.menu.is_some() || self.sheet.is_some() {
+            return None;
+        }
+        if st.airdrop.drag_image.is_none() && st.airdrop.drop_hover != Some(self.m.id) {
+            return None;
+        }
+        Some(layout::drop_zone(self.edge, (self.ctx.w, self.ctx.h), self.airdrop_rest?))
+    }
+
+    pub fn near_airdrop(&self, st: &State, x: f32, y: f32) -> bool {
+        self.drop_zone(st).is_some_and(|r| r.contains(x, y))
+    }
+
     /// Take clicks exactly where there is glass.
     fn mask(&mut self, st: &State) {
         let k = self.scale;
@@ -1220,7 +1253,10 @@ impl Overlay {
             let r = self.band_place(st, 0.0);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| self.to_the_edge(st, b.0, b.1.rect)).collect();
+        let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| {
+            let rest = if b.0 == Island::AirDrop { self.airdrop_rest.unwrap_or(b.1.rect) } else { b.1.rect };
+            self.to_the_edge(st, b.0, rest)
+        }).collect();
         for r in resting {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
@@ -1228,6 +1264,10 @@ impl Overlay {
         for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
+        }
+        if let Some(zone) = self.drop_zone(st) {
+            let r = px(zone, k);
+            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (14.0 * k) as i32));
         }
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
@@ -1332,11 +1372,16 @@ impl Overlay {
         // An open panel covers its neighbours.
         let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
+        if st.airdrop.drop_hover == Some(self.m.id) && self.airdrop_rest.is_some() {
+            // Even while enlarged, the ball never steals a neighbouring button.
+            slots.sort_by_key(|s| *s == Slot::Bar(Island::AirDrop));
+        }
         slots.into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || {
                 let What::Island(i) = f.what else { return None };
-                if !self.to_the_edge(st, i, f.rect).contains(x, y) {
+                let rest = if i == Island::AirDrop { self.airdrop_rest.unwrap_or(f.rect) } else { f.rect };
+                if !self.to_the_edge(st, i, rest).contains(x, y) {
                     return None;
                 }
                 // Out in the corner it is the button next to it that is meant.

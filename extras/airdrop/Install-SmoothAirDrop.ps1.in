@@ -1,0 +1,77 @@
+# Smooth AirDrop x64. Use 64-bit Windows PowerShell 5.1 as the intended owner.
+# The packaging step pins the exact daemon. Never run an unverified script.
+[CmdletBinding()]
+param([switch]$Check)
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess -or
+    [Environment]::SystemDirectory -ine 'C:\Windows\System32' -or
+    [Environment]::GetFolderPath('ProgramFiles') -ine 'C:\Program Files') {
+    throw 'Requires Windows PowerShell 5.1 x64 and standard Windows and Program Files paths.'
+}
+$env:PSModulePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
+Set-Location -LiteralPath 'C:\Windows\System32'
+$root = 'C:\Program Files\SmoothAirDrop'
+$service = 'SmoothAirDropRadio'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $identity.User.Value
+if ($sid -notmatch '^S-1-5-21-\d+-\d+-\d+-\d+$') { throw 'Use the interactive Windows account.' }
+if (!$Check -and !([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Administrator confirmation required. Use the same account that runs Smooth.'
+}
+$runtime = 'C:\Program Files\nekodrop'
+if (Test-Path -LiteralPath "$PSScriptRoot\runtime" -PathType Container) { $runtime = "$PSScriptRoot\runtime" }
+$files = [ordered]@{
+    'airdrop-send.exe' = '@DAEMON_SHA256@'
+    'radio\nekodrop-radio-rtl.exe' = '9C2B68AE17751633649AC19D8C7533EE4A9104E26CBD95D60A36FADD904099DC'
+    'awdl\awdld.exe' = 'F0CF00ADEF78AEF0ADFDD3BE3148ED088D15E5E2777191D88356E4DC75DEC2A1'
+    'awdl\wintun.dll' = 'E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE'
+}
+$payload = @{}
+foreach ($name in $files.Keys) {
+    $source = if ($name -eq 'airdrop-send.exe') { Join-Path $PSScriptRoot $name } else { Join-Path $runtime $name }
+    $item = Get-Item -LiteralPath $source
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 32MB) { throw "Invalid input $name" }
+    $bytes = [IO.File]::ReadAllBytes($source)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') } finally { $sha.Dispose() }
+    if ($digest -ne $files[$name]) { throw "Unexpected release hash for $name" }
+    $payload[$name] = $bytes
+}
+$device = Get-CimInstance Win32_PnPEntity -Filter "DeviceID LIKE 'PCI%'" | Where-Object { $_.DeviceID -like 'PCI\VEN_10EC&DEV_C852*' }
+if (!$device) { throw 'RTL8852CE required.' }
+$proxy = Get-ChildItem -LiteralPath 'C:\Windows\INF' -Filter 'oem*.inf' | Where-Object {
+    $text = [IO.File]::ReadAllText($_.FullName).Replace([string][char]0,'')
+    $text -match 'winawdl_regproxy' -and $text -match 'PCI\\VEN_10EC&DEV_C852'
+} | Select-Object -First 1
+if (!$proxy) { throw 'No staged RTL8852CE proxy. This package cannot install drivers.' }
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;$sid)")
+# Service start and query status only. No change-config, stop, or DACL rights.
+$serviceAcl = "D:P(A;;0xF01FF;;;SY)(A;;0xF01FF;;;BA)(A;;0x14;;;$sid)"
+$null = [Security.AccessControl.RawSecurityDescriptor]::new($serviceAcl)
+if ($Check) { Write-Output 'All four payload hashes, hardware, staged proxy and service ACL verified. No changes made.'; return }
+if (Get-Process -Name 'airdrop-send','nekodrop-radio-rtl','awdld','nekodrop' -ErrorAction SilentlyContinue) { throw 'Close AirDrop before installation.' }
+if (Test-Path -LiteralPath $root) { throw 'Protected destination already exists. No overwrite.' }
+if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Service already exists.' }
+if (Get-ScheduledTask -TaskPath '\' -TaskName 'SmoothAirDrop' -ErrorAction SilentlyContinue | Where-Object State -ne 'Disabled') {
+    throw 'Review and disable the legacy SmoothAirDrop task before installation.'
+}
+$null = [IO.Directory]::CreateDirectory($root, $acl)
+try {
+    foreach ($name in $payload.Keys) {
+        $dest = Join-Path $root $name
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+        [IO.File]::WriteAllBytes($dest, $payload[$name])
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash -ne $files[$name]) { throw "Copy failed: $name" }
+    }
+    [IO.File]::WriteAllText("$root\owner.sid",$sid,[Text.Encoding]::ASCII)
+    & 'C:\Windows\System32\icacls.exe' $root /setowner '*S-1-5-32-544' /T
+    if ($LASTEXITCODE -ne 0) { throw 'Protected ownership failed.' }
+    New-Service -Name $service -DisplayName 'Smooth AirDrop Radio' -BinaryPathName '"C:\Program Files\SmoothAirDrop\airdrop-send.exe" radio-service' -StartupType Manual -Description 'RTL8852CE radio lease for Smooth. Files are handled by the interactive user.' | Out-Null
+    & 'C:\Windows\System32\sc.exe' sdset $service $serviceAcl
+    if ($LASTEXITCODE -ne 0) { throw 'Service ACL failed.' }
+    [IO.File]::WriteAllText("$root\install.log",'OK')
+} catch {
+    [IO.File]::WriteAllText("$root\install.log",$_.Exception.Message)
+    throw
+}
