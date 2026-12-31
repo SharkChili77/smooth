@@ -3843,6 +3843,9 @@ impl App {
     }
     /// Say when a limit is nearly used up, and when it is back.
     fn sync_agent_tools(&mut self) {
+        if self.st.apps.is_empty() {
+            return;
+        }
         let mut discovered = vec![];
         for p in &self.st.accounts {
             let key = crate::views::bar::agent_key(&p.maker);

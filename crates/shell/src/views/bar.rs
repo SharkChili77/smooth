@@ -2565,7 +2565,7 @@ mod tests {
         assert_eq!(upright.0, H);
 
         st.cfg.bar.edge = Edge::Bottom;
-        let mut easel = crate::ui::tests::Easel::new();
+        let easel = crate::ui::tests::Easel::new();
         let bar_out = easel.draw(&st, ctx, horiz, |ui| draw(ui, Island::Ai));
         let icon_spot = bar_out.spots.iter().rfind(|s| matches!(&s.act, Act::AgentTool(m) if m == "Codex")).expect("codex icon spot");
         assert!(bar_out.spots.iter().rfind(|s| s.r.contains(icon_spot.r.cx(), icon_spot.r.cy())).is_some_and(|s| matches!(&s.act, Act::AgentTool(_))));
