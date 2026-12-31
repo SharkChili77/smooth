@@ -774,7 +774,15 @@ impl App {
                 self.close(false);
                 jobs::choose_tool(&self.link, t);
             }
-            Act::AgentTool(maker) => self.agent_tool(maker, at),
+            Act::AgentTool(maker) => {
+                let key = crate::views::bar::agent_key(&maker);
+                let again = self.agent_click.take().is_some_and(|(k, t)| k == key && t.elapsed() < tray::double_click_time());
+                if again {
+                    self.agent_tool(maker, at);
+                } else {
+                    self.agent_click = Some((key, Instant::now()));
+                }
+            }
             Act::ChooseAgentTool(maker) => {
                 self.close(false);
                 jobs::choose_agent_tool(&self.link, maker, false);

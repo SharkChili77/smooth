@@ -1089,7 +1089,7 @@ fn ai_icons_capsule(f: &mut Flow, st: &State, all: &[(&Plan, Vec<Window>)]) {
             f.add(26.0, |ui, r| {
                 let box_r = r.center(26.0, 26.0);
                 draw_filled_app_icon(ui, st, box_r, &maker, rem);
-                let label = tr("Open {}").replace("{}", &maker);
+                let label = tr("Double-click to open {}").replace("{}", &maker);
                 let s = ui.spot(box_r, &label, 8.0, Act::AgentTool(maker.clone()));
                 s.alt = Act::Open(What::Menu(Menu::Bar));
                 s.tip = Some(label);
@@ -1117,7 +1117,7 @@ fn ai_icons_capsule(f: &mut Flow, st: &State, all: &[(&Plan, Vec<Window>)]) {
         f.add(26.0, |ui, r| {
             let box_r = r.center(26.0, 26.0);
             draw_filled_app_icon(ui, st, box_r, &maker, rem);
-            let label = tr("Open {}").replace("{}", &maker);
+            let label = tr("Double-click to open {}").replace("{}", &maker);
             let s = ui.spot(box_r, &label, 8.0, Act::AgentTool(maker.clone()));
             s.alt = Act::Open(What::Menu(Menu::Bar));
             s.tip = Some(label);
@@ -1421,7 +1421,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                         if let Some(m) = maker.as_deref().filter(|_| marks) {
                             super::marks::draw(ui.p, m, r.center(mark, mark), c.text);
                             if !quiet {
-                                let label = tr("Open {}").replace("{}", m);
+                                let label = tr("Double-click to open {}").replace("{}", m);
                                 let s = ui.spot(r, &label, 12.0, Act::AgentTool(m.to_owned()));
                                 s.alt = Act::Open(What::Menu(Menu::Bar));
                                 s.tip = Some(label);

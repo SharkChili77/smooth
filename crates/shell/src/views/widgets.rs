@@ -541,7 +541,7 @@ fn service(ui: &mut Ui, r: Rect, maker: &str) -> (Rect, Rect) {
         None if super::marks::known(maker).is_some() => super::marks::draw(ui.p, maker, icon.center(18.0, 18.0), ui.c.text),
         None => letter(ui.p, &ui.c, maker, icon),
     }
-    let label = tr("Open {}").replace("{}", maker);
+    let label = tr("Double-click to open {}").replace("{}", maker);
     ui.spot(icon, &label, 7.0, Act::AgentTool(maker.to_owned())).tip = Some(label.clone());
     h.cut_left(9.0);
     (h, q)

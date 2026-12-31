@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.2
+
+### New
+
+- Double-click an AI agent icon in the AI limits capsule or detail card to open or focus the matching tool, with automatic path discovery saved to `[ai.tools]` (`Settings -> AI limits`).
+- Added Antigravity CLI (`agy usage --json`) quota support, startup retry/cache persistence, and the monochrome `Icon fill` display mode.
+- Added the unified System Monitor capsule (CPU / Memory / Disks), scrollable top processes with right-click End task, configurable Disk cleanup with Windows Storage Sense fallback, Focus Watch Dial sphere, and Desktop dark liquid glass customization.
+- Auto-updater checks `SharkChili77/smooth` releases so custom features stay preserved across updates.
+
 ## 0.7.1
 
 ### Fixed

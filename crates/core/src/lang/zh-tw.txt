@@ -1029,6 +1029,6 @@ Icon fill = Icon fill
 Wk = Wk
 Mo = Mo
 Length = Length
-Open {} = Open {}
 Agent tool paths = Agent tool paths
 Not found yet = Not found yet
+Double-click to open {} = Double-click to open {}

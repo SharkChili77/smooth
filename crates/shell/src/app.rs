@@ -375,6 +375,7 @@ pub struct App {
     /// What the pill of an upright bar has said last, see `State::pill_news`.
     told: Option<String>,
     pub tray_click: Option<(usize, Instant)>,
+    pub agent_click: Option<(String, Instant)>,
     pub tray_hover: tray::Hover,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -572,6 +573,7 @@ impl App {
             unpainted: 0,
             told: None,
             tray_click: None,
+            agent_click: None,
             tray_hover: Default::default(),
             starting: vec![],
             switch_all: vec![],
