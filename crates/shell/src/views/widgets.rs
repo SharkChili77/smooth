@@ -46,7 +46,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) }).min(max)),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
-            Island::AirDrop => (420.0, airdrop_height(st).min(max)),
+            Island::AirDrop => (340.0, airdrop_height(st).min(max)),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
             Island::Tray => super::quick::tray_size(st, ctx),
             Island::Apps => {
@@ -903,7 +903,8 @@ fn airdrop_height(st: &State) -> f32 {
         h += 46.0;
     }
     if ad.flash_done.is_some_and(|(ok, _, _)| !ok) { h += 40.0; }
-    h + ad.peers.len().clamp(2, 5) as f32 * 52.0
+    let device_rows = ad.peers.len().max(1).div_ceil(2).clamp(1, 3);
+    h + device_rows as f32 * 102.0
 }
 
 fn airdrop_panel(ui: &mut Ui, mut a: Rect) {
@@ -924,8 +925,8 @@ fn airdrop_panel(ui: &mut Ui, mut a: Rect) {
         ui.text(t("传输记录", "Transfer history"), head, 15.0, 600, c.text);
         return;
     }
-    ui.button(head.cut_right(100.0), Some(g::CLOCK), t("记录", "History"), Kind::Normal, Act::AirDropHistory(true));
-    ui.text(t("隔空投送", "AirDrop"), head.cut_left(84.0), 15.0, 600, c.text);
+    ui.button(head.cut_right(80.0), Some(g::CLOCK), t("记录", "History"), Kind::Normal, Act::AirDropHistory(true));
+    ui.text(t("隔空投送", "AirDrop"), head.cut_left(76.0), 15.0, 600, c.text);
     if ad.receiving {
         ui.text(t("可接收", "Ready"), head, 11.5, 500, c.good);
     }
@@ -1069,7 +1070,8 @@ fn airdrop_panel(ui: &mut Ui, mut a: Rect) {
         };
         ui.center(prompt, a, 13.0, 400, c.dim);
     } else {
-        ui.out.body = Some((a, ad.peers.len() as f32 * 52.0));
+        let device_rows = ad.peers.len().div_ceil(2);
+        ui.out.body = Some((a, device_rows as f32 * 102.0));
     }
 }
 
@@ -1078,26 +1080,32 @@ fn airdrop_devices(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let ad = &st.airdrop;
     let selected = ad.active_peer(&st.cfg.airdrop.last_peer);
-    for p in &ad.peers {
-        let row = a.cut_top(52.0).inset(0.0, 3.0);
-        let chosen = selected.is_some_and(|q| q.id == p.id);
-        if chosen {
-            ui.plate(row, 12.0, c.accent.alpha(if c.dark { 0.18 } else { 0.10 }));
-        } else {
-            ui.card(row);
+    let tile_w = 104.0;
+    let tile_h = 94.0;
+    let gap = 10.0;
+    for chunk in ad.peers.chunks(2) {
+        let band = a.cut_top(tile_h + 8.0);
+        let total_w = chunk.len() as f32 * tile_w + (chunk.len().saturating_sub(1)) as f32 * gap;
+        for (p, tile) in chunk.iter().zip(band.center(total_w, tile_h).columns(chunk.len(), gap)) {
+            let chosen = selected.is_some_and(|q| q.id == p.id);
+            if chosen {
+                ui.plate(tile, 14.0, c.accent.alpha(if c.dark { 0.20 } else { 0.12 }));
+            } else {
+                ui.card(tile);
+            }
+            let mut inner = tile.inset(8.0, 8.0);
+            if !ad.pending_files.is_empty() && ad.active.is_none() {
+                ui.right(t("发送", "Send"), rect(tile.x, tile.y + 6.0, tile.w - 8.0, 14.0), 10.5, 600, c.accent);
+            } else if chosen {
+                ui.p.icon(g::CHECK, rect(tile.right() - 20.0, tile.y + 6.0, 14.0, 14.0), 11.0, c.accent);
+            }
+            ui.p.icon(g::PHONE, inner.cut_top(34.0), 22.0, c.accent);
+            inner.cut_top(4.0);
+            ui.center(&p.name, inner.cut_top(18.0), 12.5, 600, c.text);
+            ui.center(p.display_model(), inner, 10.5, 400, c.dim);
+            let key = if p.target_id.is_empty() { &p.id } else { &p.target_id };
+            ui.spot(tile, &p.name, 14.0, Act::AirDropPickPeer(key.clone()));
         }
-        let mut inner = row.inset(10.0, 5.0);
-        ui.p.icon(g::PHONE, inner.cut_left(26.0), 16.0, c.accent);
-        inner.cut_left(6.0);
-        if !ad.pending_files.is_empty() && ad.active.is_none() {
-            ui.right(t("发送", "Send"), inner.cut_right(58.0), 12.0, 600, c.accent);
-        } else if chosen {
-            ui.p.icon(g::CHECK, inner.cut_right(24.0), 14.0, c.accent);
-        }
-        ui.text(&p.name, inner.cut_top(19.0), 13.0, 600, c.text);
-        ui.text(p.display_model(), inner, 11.0, 400, c.dim);
-        let key = if p.target_id.is_empty() { &p.id } else { &p.target_id };
-        ui.spot(row, &p.name, 12.0, Act::AirDropPickPeer(key.clone()));
     }
 }
 

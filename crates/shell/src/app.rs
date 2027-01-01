@@ -1166,13 +1166,23 @@ impl App {
                     && self.st.airdrop.active.is_none()
                     && self.st.airdrop.incoming.is_none()
                     && self.st.airdrop.offer.is_none()
-                    && self.st.airdrop.pending_files.is_empty()
-                    && !self.st.cfg.airdrop.resident
-                    && !self.st.airdrop.resident
-                    && !self.st.airdrop.receiving
-                    && self.panel() != Some(&What::Widget(Island::AirDrop))
                 {
-                    self.airdrop_handback();
+                    if self.st.airdrop.pending_files.is_empty()
+                        && !self.st.cfg.airdrop.resident
+                        && !self.st.airdrop.resident
+                        && !self.st.airdrop.receiving
+                        && self.panel() != Some(&What::Widget(Island::AirDrop))
+                    {
+                        self.airdrop_handback();
+                    } else {
+                        self.st.airdrop.phase = crate::airdrop::AirDropPhase::Idle;
+                        self.to.airdrop.set_resident(
+                            self.st.cfg.airdrop.resident || self.st.airdrop.resident,
+                            false,
+                            self.st.airdrop.receiving,
+                            false,
+                        );
+                    }
                     dirty = true;
                 }
                 if dirty {
@@ -4574,7 +4584,7 @@ impl App {
         self.st.airdrop.flash_done = None;
         self.st.airdrop.phase = crate::airdrop::AirDropPhase::Scanning;
         self.to.airdrop.scan(self.st.cfg.airdrop.resident);
-        self.after(Tick::AirDrop, 90_000);
+        self.after(Tick::AirDrop, 10_000);
         self.dirty |= topic::AIRDROP;
     }
 
