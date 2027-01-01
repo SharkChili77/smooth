@@ -2393,15 +2393,18 @@ impl App {
                 }
                 self.point(n, Some((x, y)));
                 let goal = self.goal(n, x, y, load);
-                let shift_now = win::shift_held() || crate::drop::shift();
-                let hover = (goal == Some(Goal::AirDrop))
+                let shift_now = self.st.cfg.airdrop.shift_batch && (win::shift_held() || crate::drop::shift());
+                let want_orb = self.st.cfg.airdrop.drop_orb;
+                let hover = (goal == Some(Goal::AirDrop) && want_orb)
                     .then_some(self.screens[n].m.id)
-                    .or_else(|| self.st.airdrop.shift_batch.filter(|&m| m == self.screens[n].m.id))
-                    .or_else(|| self.st.airdrop.absorb_until.and(self.st.airdrop.drop_hover).filter(|&m| m == self.screens[n].m.id));
+                    .or_else(|| self.st.airdrop.shift_batch.filter(|&m| want_orb && m == self.screens[n].m.id))
+                    .or_else(|| self.st.airdrop.absorb_until.and(self.st.airdrop.drop_hover).filter(|&m| want_orb && m == self.screens[n].m.id));
                 let orb_text = if shift_now || self.st.airdrop.shift_batch.is_some() {
                     crate::airdrop::t("继续拖入 · 松开 Shift 集中投送", "Drop to add · release Shift to send")
-                } else {
+                } else if self.st.cfg.airdrop.shift_batch {
                     crate::airdrop::t("隔空投送（按住 Shift 可连续吸入）", "AirDrop (hold Shift to batch)")
+                } else {
+                    crate::airdrop::t("隔空投送", "AirDrop")
                 };
                 drop::hint(goal.map(|g| match g {
                     Goal::Bin => Hint { does: Does::Move, text: tr("Recycle Bin").into() },
@@ -2476,7 +2479,7 @@ impl App {
         let point_dips = dropped_screen.map(|n| self.screens[n].desktop_point(at.0, at.1));
         let goal = dropped_screen.zip(point_dips).and_then(|(n, (x, y))| self.goal(n, x, y, load));
         if goal == Some(Goal::AirDrop) {
-            let shift_now = win::shift_held() || crate::drop::shift();
+            let shift_now = self.st.cfg.airdrop.shift_batch && (win::shift_held() || crate::drop::shift());
             let send_files = if !files.is_empty() {
                 files
             } else {
@@ -2484,7 +2487,12 @@ impl App {
             };
             if !send_files.is_empty() {
                 let monitor = dropped_screen.map_or(self.st.monitor, |n| self.screens[n].m.id);
-                self.airdrop_orb_drop(send_files, monitor, point_dips, shift_now);
+                if self.st.cfg.airdrop.drop_orb || shift_now {
+                    self.airdrop_orb_drop(send_files, monitor, point_dips, shift_now);
+                } else {
+                    let from = dropped_screen.and_then(|n| self.screens[n].island(Island::AirDrop));
+                    self.airdrop_drop(send_files, monitor, from);
+                }
             }
             self.dragged(h, load, None);
             if self.st.airdrop.drag_image.take().is_some() { self.dirty |= topic::AIRDROP; }

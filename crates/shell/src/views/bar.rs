@@ -160,7 +160,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
             _ => None,
         };
     }
-    if i == Island::AirDrop && st.airdrop.drop_hover == Some(ctx.monitor) {
+    if i == Island::AirDrop && st.cfg.airdrop.drop_orb && st.airdrop.drop_hover == Some(ctx.monitor) {
         return drop_orb(ui);
     }
     island(&mut Flow::new(Some(ui), sh, st, ctx, i), st, ctx, i);

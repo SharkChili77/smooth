@@ -4303,6 +4303,19 @@ impl App {
             self.watch_sources();
             self.after(Tick::Limits, 0);
         }
+        if was.airdrop.receive_dir != now.airdrop.receive_dir {
+            self.st.airdrop.receive_dir = now.airdrop.receive_dir.clone();
+            self.to.airdrop.set_dest(now.airdrop.receive_dir.clone());
+            if now.airdrop.receive_dir.is_empty() {
+                self.to.airdrop.probe();
+            }
+        }
+        if !now.airdrop.drop_orb && (self.st.airdrop.drop_hover.take().is_some() || self.st.airdrop.absorb_until.take().is_some()) {
+            self.dirty |= topic::AIRDROP;
+        }
+        if !now.airdrop.shift_batch && self.st.airdrop.shift_batch.take().is_some() {
+            self.dirty |= topic::AIRDROP;
+        }
         if now.general.updates && !was.general.updates {
             self.look_for_update();
         }
@@ -4463,7 +4476,9 @@ impl App {
         }
         self.st.airdrop.history_page = false;
         self.st.airdrop.flash_done = None;
-        self.st.airdrop.drop_hover = Some(monitor);
+        if self.st.cfg.airdrop.drop_orb {
+            self.st.airdrop.drop_hover = Some(monitor);
+        }
         if self.st.airdrop.active.is_none() && self.st.airdrop.phase != crate::airdrop::AirDropPhase::Scanning {
             self.airdrop_scan();
         }

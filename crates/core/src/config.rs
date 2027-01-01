@@ -349,6 +349,8 @@ pub struct AirDropCfg {
     pub last_peer: String,
     pub receive_dir: String,
     pub resident: bool,
+    pub drop_orb: bool,
+    pub shift_batch: bool,
 }
 
 impl Default for AirDropCfg {
@@ -358,6 +360,8 @@ impl Default for AirDropCfg {
             last_peer: String::new(),
             receive_dir: String::new(),
             resident: true,
+            drop_orb: true,
+            shift_batch: true,
         }
     }
 }
@@ -1575,6 +1579,10 @@ impl Config {
         self.bar.light_shadow_percent = self.bar.light_shadow_percent.min(100);
         self.look.reflection_percent = self.look.reflection_percent.min(100);
         self.look.clarity_percent = self.look.clarity_percent.min(100);
+        self.look.liquid_clarity_percent = self.look.liquid_clarity_percent.min(100);
+        self.look.refraction_percent = self.look.refraction_percent.min(100);
+        self.look.rim_glow_percent = self.look.rim_glow_percent.min(100);
+        self.look.theme_fade_ms = self.look.theme_fade_ms.min(800);
         self.look.switch_fade_ms = self.look.switch_fade_ms.min(800);
         self.look.switch_grain_percent = self.look.switch_grain_percent.min(100);
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
@@ -1588,7 +1596,6 @@ impl Config {
         self.home.focus_presets = self.home.focus_presets.map(|n| n.clamp(1, 240));
         self.home.break_minutes = self.home.break_minutes.clamp(1, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
-        self.home.break_minutes = self.home.break_minutes.clamp(0, 60);
         self.home.remind_minutes = self.home.remind_minutes.clamp(0, 24 * 60);
         self.home.timers = self.home.timers.map(|m| m.clamp(1, 180));
         self.feeds.remember = self.feeds.remember.clamp(10, 1000);

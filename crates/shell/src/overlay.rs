@@ -768,7 +768,7 @@ impl Overlay {
             }
         }
         self.airdrop_rest = None;
-        let orb = st.airdrop.drop_hover == Some(self.m.id);
+        let orb = st.cfg.airdrop.drop_orb && st.airdrop.drop_hover == Some(self.m.id);
         if !grown.is_some_and(|g| g.0 == Island::AirDrop) {
             if let Some((_, r)) = places.iter_mut().find(|p| p.0 == Island::AirDrop) {
                 self.airdrop_rest = Some(*r);

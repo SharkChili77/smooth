@@ -34,6 +34,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
         Page::Ai => (g::BOLT, tr("AI limits")),
+        Page::AirDrop => (g::AIRDROP, crate::airdrop::t("隔空投送", "AirDrop")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
         Page::About => (g::INFO, tr("About")),
@@ -527,6 +528,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.antigravity", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.tools", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::AirDrop => &["airdrop.drop_orb", "airdrop.shift_batch", "airdrop.resident", "airdrop.receive_dir"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -563,6 +565,7 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Alerts => alerts(l),
         Page::Keys => keys(l),
         Page::Ai => ai(l),
+        Page::AirDrop => airdrop(l),
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
         Page::About => about(l),
@@ -631,9 +634,6 @@ fn look(l: &mut List) {
                 |c| c.look.desktop_liquid_glass ^= true,
             );
             if cfg.look.desktop_liquid_glass {
-                l.range(tr("Liquid glass clarity"), cfg.look.liquid_clarity_percent.into(), 100, "%", Slide::LiquidClarity);
-                l.range(tr("Edge refraction depth"), cfg.look.refraction_percent.into(), 100, "%", Slide::Refraction);
-                l.range(tr("Specular rim highlight"), cfg.look.rim_glow_percent.into(), 100, "%", Slide::RimGlow);
                 l.range(tr("Light/dark transition"), cfg.look.theme_fade_ms, 800, " ms", Slide::ThemeFadeMs);
             }
         }
@@ -646,10 +646,25 @@ fn look(l: &mut List) {
             if cfg.look.glass == Glass::Live && st.saving() {
                 l.note(tr("Power is being saved, so the glass is made from the wallpaper for now."));
             }
-            l.toggle(tr("Dynamic glass islands"), tr("Soft reflections follow the pointer on translucent islands"), cfg.look.dynamic_islands, |c| c.look.dynamic_islands ^= true);
-            if cfg.look.dynamic_islands {
-                l.range(tr("Island clarity"), cfg.look.clarity_percent.into(), 100, "%", Slide::Clarity);
-                l.range(tr("Reflection strength"), cfg.look.reflection_percent.into(), 100, "%", Slide::Reflection);
+            if cfg.look.glass != Glass::Solid {
+                l.toggle(tr("Dynamic glass islands"), tr("Soft reflections follow the pointer on translucent islands"), cfg.look.dynamic_islands, |c| c.look.dynamic_islands ^= true);
+                if cfg.look.dynamic_islands {
+                    l.range(tr("Reflection strength"), cfg.look.reflection_percent.into(), 100, "%", Slide::Reflection);
+                    if cfg.look.theme != Theme::Dark {
+                        l.range(
+                            crate::airdrop::t("浅色胶囊通透度", "Light island clarity"),
+                            cfg.look.clarity_percent.into(),
+                            100,
+                            "%",
+                            Slide::Clarity,
+                        );
+                    }
+                }
+                if cfg.look.theme == Theme::Dark || cfg.look.desktop_liquid_glass {
+                    l.range(tr("Liquid glass clarity"), cfg.look.liquid_clarity_percent.into(), 100, "%", Slide::LiquidClarity);
+                    l.range(tr("Edge refraction depth"), cfg.look.refraction_percent.into(), 100, "%", Slide::Refraction);
+                    l.range(tr("Specular rim highlight"), cfg.look.rim_glow_percent.into(), 100, "%", Slide::RimGlow);
+                }
             }
         } else {
             l.note(tr("Transparency effects are switched off in Windows, so the glass is solid."));
@@ -871,6 +886,15 @@ fn islands(l: &mut List) {
             l.toggle(tr("Show CPU curve"), "", cfg.bar.system_curve, |c| c.bar.system_curve ^= true);
             if cfg.bar.zone(Island::Disk).is_none() {
                 l.pick(tr("Disk readout"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+                if st.stats.disks.len() > 1 {
+                    let all = [tr("All together").to_string()].into_iter().chain(st.stats.disks.iter().map(|d| d.name())).collect::<Vec<_>>();
+                    let widest = all.iter().map(|n| l.ui.p.measure(n, 13.0, 600)).fold(0.0, f32::max);
+                    let name = match cfg.bar.drives(&st.stats.disks, |d| d.letter) {
+                        [d] => d.name(),
+                        _ => all[0].clone(),
+                    };
+                    l.select(tr("Drive"), "", &name, widest, Menu::Drive);
+                }
             }
         }
         if i == Island::System && now.is_none() && [Island::Memory, Island::Cpu, Island::Disk].into_iter().any(|x| cfg.bar.zone(x).is_some()) {
@@ -1110,6 +1134,8 @@ fn home(l: &mut List) {
     l.toggle(tr("Ring when the time is up"), "", cfg.home.ring, |c| c.home.ring ^= true);
     l.pick(tr("Quick timers"), tr("Minutes"), picks!(cfg.home.timers, home.timers; "3 · 10" => [3, 10], "5 · 15" => [5, 15], "10 · 30" => [10, 30], "20 · 60" => [20, 60]));
     l.section(tr("Focus"));
+    l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
+    l.pick(tr("Break (min)"), "", picks!(cfg.home.break_minutes, home.break_minutes; "3" => 3, "5" => 5, "10" => 10, "15" => 15, "20" => 20));
     for (index, title) in [tr("First focus shortcut"), tr("Second focus shortcut")].into_iter().enumerate() {
         l.range(title, cfg.home.focus_presets[index] as u16, 240, tr("min"), Slide::Preset(index));
     }
@@ -1142,8 +1168,6 @@ fn home(l: &mut List) {
         );
         l.toggle(tr("Watch dial liquid wave"), "", cfg.home.focus_dial_wave, |c| c.home.focus_dial_wave ^= true);
     }
-    l.pick(tr("Break (min)"), "", picks!(cfg.home.break_minutes, home.break_minutes; "3" => 3, "5" => 5, "10" => 10, "15" => 15, "20" => 20));
-    l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
     l.section(tr("Calendar"));
     l.pick(tr("Remind before events"), tr("Minutes"), picks!(cfg.home.remind_minutes, home.remind_minutes; tr("Off") => 0, "5" => 5, "10" => 10, "15" => 15, "30" => 30, "60" => 60));
 }
@@ -1471,6 +1495,91 @@ fn ai(l: &mut List) {
     l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
 }
 
+fn airdrop(l: &mut List) {
+    use crate::airdrop::t;
+    let st = l.ui.st;
+    let cfg = &st.cfg;
+    let ad = &st.airdrop;
+    l.section(t("隔空投送 · AirDrop", "AirDrop"));
+    let on = cfg.bar.zone(Island::AirDrop).is_some();
+    let sub = l.room(Island::AirDrop);
+    l.switch(tr("Show this island"), sub, on, Act::Set(Rc::new(move |c| c.bar.put(Island::AirDrop, (!on).then_some(Zone::Middle)))));
+    if !ad.runtime_ready {
+        let msg = if ad.status_text.is_empty() {
+            t("未安装 AirDrop 伴侣扩展，请按指南配置一次服务", "AirDrop companion is not installed yet")
+        } else {
+            ad.status_text.as_str()
+        };
+        l.button(
+            t("伴侣扩展状态", "Companion runtime"),
+            msg,
+            t("查看说明", "Setup guide"),
+            Act::Url("https://github.com/SharkChili77/smooth/blob/custom-v0.7/docs/airdrop.md".into()),
+        );
+    } else {
+        let adapter = if ad.card_name.is_empty() {
+            t("无线网卡", "Wi-Fi adapter")
+        } else {
+            ad.card_name.as_str()
+        };
+        let state_text = if ad.card_taken {
+            if ad.resident {
+                t("已开启常驻接管 · 可随时收发", "Resident active · ready to send and receive")
+            } else {
+                t("网卡正在隔空投送接管中", "Wi-Fi adapter currently active for AirDrop")
+            }
+        } else if ad.wired_online {
+            t("有线在线 · 待机零占卡，发送/接收时按需调度", "Ethernet online · idle standby until needed")
+        } else {
+            t("待机中 · 传输期间短暂接管并在结束后归还 Wi-Fi", "Standby · swaps Wi-Fi temporarily during transfers")
+        };
+        if ad.card_taken {
+            l.button(adapter, state_text, t("归还网卡", "Restore Wi-Fi"), Act::AirDropHandback);
+        } else {
+            l.button(adapter, state_text, t("扫描设备", "Scan devices"), Act::AirDropScan);
+        }
+    }
+
+    l.section(t("拖放与吸球动画", "Drop orb & gestures"));
+    l.toggle(
+        t("液态玻璃吸球", "Liquid Glass drop orb"),
+        t("拖入文件靠近底部隔空投送胶囊时变形为纯 iOS 液态玻璃吸球吸收文件", "Morph the AirDrop capsule into an iOS Liquid Glass orb when dragging files near it"),
+        cfg.airdrop.drop_orb,
+        |c| c.airdrop.drop_orb ^= true,
+    );
+    l.toggle(
+        t("按住 Shift 连续分批拖入", "Shift-hold multi-drop batching"),
+        t("按住 Shift 可分批拖入多个文件累计（+N），松开 Shift 后再选择设备集中投送", "Hold Shift to absorb multiple drop batches (+N) and open the device picker when released"),
+        cfg.airdrop.shift_batch,
+        |c| c.airdrop.shift_batch ^= true,
+    );
+
+    l.section(t("接收与记录", "Receiving & history"));
+    l.switch(
+        t("有线在线时常驻接收", "Resident receiver on Ethernet"),
+        t("接入有线网络时后台自动保持隔空投送可被发现与接收，不影响有线网速", "Keep AirDrop discoverable in the background while wired Ethernet is connected"),
+        cfg.airdrop.resident,
+        Act::AirDropResident(!cfg.airdrop.resident),
+    );
+    let dir_sub = if !cfg.airdrop.receive_dir.is_empty() {
+        cfg.airdrop.receive_dir.as_str()
+    } else if !ad.receive_dir.is_empty() {
+        ad.receive_dir.as_str()
+    } else {
+        t("默认：Downloads\\AirDrop", "Default: Downloads\\AirDrop")
+    };
+    l.button(t("默认接收文件夹", "Receive folder"), dir_sub, tr("Choose"), Act::AirDropFolder);
+    if !ad.history.items.is_empty() {
+        let count = ad.history.items.len();
+        let label = if crate::airdrop::zh() {
+            format!("共 {count} 条历史传输记录")
+        } else {
+            format!("{count} recorded transfers")
+        };
+        l.button(t("传输历史记录", "Transfer history"), &label, t("清空记录", "Clear"), Act::AirDropClearHistory);
+    }
+}
+
 fn feeds(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
@@ -1637,8 +1746,6 @@ mod tests {
             "ai.accounts",
             "airdrop.seeded",
             "airdrop.last_peer",
-            "airdrop.receive_dir",
-            "airdrop.resident",
         ];
         let on_pages = reset(Page::About).1;
         let mut all: Vec<&str> = on_pages.iter().chain(&stays).copied().collect();
@@ -1656,5 +1763,40 @@ mod tests {
             let (section, key) = name.split_once('.').unwrap();
             assert!(!first[section][key].is_null(), "{name}");
         }
+    }
+
+    #[test]
+    fn airdrop_settings_page_exposes_controls_and_status() {
+        let easel = crate::ui::tests::Easel::new();
+        let look = smooth_platform::util::SystemLook {
+            dark: true,
+            transparency: true,
+            animations: true,
+            h24: true,
+            language: "en",
+            accent: None,
+        };
+        let mut st = State::new(Default::default(), look);
+        st.airdrop.runtime_ready = true;
+        st.airdrop.history.items.push(crate::airdrop::AirDropHistoryItem {
+            id: "1".into(),
+            timestamp: 1_700_000_000,
+            direction: crate::airdrop::AirDropDir::Send,
+            peer_name: "iPhone".into(),
+            peer_model: "iPhone".into(),
+            files: vec!["a.jpg".into()],
+            total_bytes: 128,
+            ok: true,
+            detail: "Sent".into(),
+        });
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let head = easel.draw(&st, ctx, (W, H), |ui| draw(ui, Page::AirDrop));
+        let (body_r, total_h) = head.body.expect("AirDrop settings should have scrollable body");
+        let body_out = easel.draw(&st, ctx, (body_r.w, total_h), |ui| body(ui, Page::AirDrop));
+        assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::AirDropResident(_))));
+        assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::AirDropFolder)));
+        assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::AirDropScan)));
+        assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::AirDropClearHistory)));
+        assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::Set(_))));
     }
 }
