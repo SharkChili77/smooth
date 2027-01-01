@@ -12,6 +12,42 @@ pub enum DeviceKind {
     Phone,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Connection {
+    #[default]
+    Unknown,
+    Wireless24G,
+    Bluetooth,
+    Usb,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatteryPart {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatteryParts {
+    pub left: Option<BatteryPart>,
+    pub right: Option<BatteryPart>,
+    pub case: Option<BatteryPart>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Peripheral {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub connection: Connection,
+    pub percent: Option<u8>,
+    pub charging: bool,
+    pub sleeping: bool,
+    pub connected: bool,
+    pub container: u128,
+    pub parts: Option<BatteryParts>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bluetooth {
     pub name: String,
@@ -141,6 +177,62 @@ pub fn rings(devices: &[Bluetooth]) -> Vec<(&Bluetooth, u8)> {
     all
 }
 
+fn same_peripheral(a: &Peripheral, b: &Bluetooth) -> bool {
+    if a.container != 0 && b.container != 0 && a.container == b.container {
+        return true;
+    }
+    let an = a.name.trim().to_lowercase();
+    let bn = b.name.trim().to_lowercase();
+    !an.is_empty() && an == bn
+}
+
+/// Active wireless peripherals merged with Bluetooth battery devices, deduplicated and sorted by lowest battery first.
+pub fn active_peripherals(bt: &[Bluetooth], peripherals: &[Peripheral]) -> Vec<Peripheral> {
+    let mut out: Vec<Peripheral> = peripherals
+        .iter()
+        .filter(|p| p.connected || (p.sleeping && p.percent.is_some()))
+        .cloned()
+        .collect();
+
+    for b in bt.iter().filter(|d| d.connected) {
+        if let Some(existing) = out.iter_mut().find(|p| same_peripheral(p, b)) {
+            if existing.percent.is_none() {
+                existing.percent = b.battery;
+            }
+            if existing.kind == DeviceKind::Other && b.kind != DeviceKind::Other {
+                existing.kind = b.kind;
+            }
+            if existing.container == 0 {
+                existing.container = b.container;
+            }
+        } else if b.battery.is_some() {
+            out.push(Peripheral {
+                id: if b.container != 0 { format!("bt:{:032x}", b.container) } else { format!("bt:{}", b.name) },
+                name: b.name.clone(),
+                kind: b.kind,
+                connection: Connection::Bluetooth,
+                percent: b.battery,
+                charging: false,
+                sleeping: false,
+                connected: true,
+                container: b.container,
+                parts: None,
+            });
+        }
+    }
+
+    out.sort_by_key(|p| (!p.connected, p.percent.unwrap_or(255), p.charging, p.sleeping, p.name.to_lowercase()));
+    out
+}
+
+/// Single lowest-battery peripheral for the status bar ring.
+pub fn lowest_peripheral(bt: &[Bluetooth], peripherals: &[Peripheral]) -> Option<Peripheral> {
+    active_peripherals(bt, peripherals)
+        .into_iter()
+        .filter(|p| p.percent.is_some())
+        .min_by_key(|p| (p.percent.unwrap_or(255), p.charging, p.sleeping, p.name.to_lowercase()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +310,55 @@ mod tests {
         let d = |name: &str, connected, battery| Bluetooth { name: name.into(), connected, battery, ..Default::default() };
         let all = [d("a", true, Some(90)), d("b", true, Some(12)), d("c", true, None), d("d", true, Some(100)), d("e", true, Some(50)), d("f", false, Some(1))];
         assert_eq!(rings(&all).iter().map(|(d, v)| (d.name.as_str(), *v)).collect::<Vec<_>>(), [("a", 90), ("b", 12), ("e", 50)]);
+    }
+    #[test]
+    fn lowest_peripheral_deduplicates_and_picks_emptiest() {
+        let bt = [
+            Bluetooth { name: "Logitech G Pro".into(), connected: true, battery: Some(80), kind: DeviceKind::Mouse, container: 11, audio: false },
+            Bluetooth { name: "WH-1000XM5".into(), connected: true, battery: Some(25), kind: DeviceKind::Headphones, container: 22, audio: true },
+        ];
+        let periphs = [
+            Peripheral {
+                id: "p1".into(),
+                name: "Logitech G Pro".into(),
+                kind: DeviceKind::Mouse,
+                connection: Connection::Wireless24G,
+                percent: Some(80),
+                charging: false,
+                sleeping: false,
+                connected: true,
+                container: 11,
+                parts: None,
+            },
+            Peripheral {
+                id: "p2".into(),
+                name: "Keychron K2".into(),
+                kind: DeviceKind::Keyboard,
+                connection: Connection::Bluetooth,
+                percent: Some(15),
+                charging: true,
+                sleeping: false,
+                connected: true,
+                container: 33,
+                parts: None,
+            },
+            Peripheral {
+                id: "p3".into(),
+                name: "Xbox Controller".into(),
+                kind: DeviceKind::Gamepad,
+                connection: Connection::Wireless24G,
+                percent: Some(15),
+                charging: false,
+                sleeping: false,
+                connected: true,
+                container: 44,
+                parts: None,
+            },
+        ];
+        let active = active_peripherals(&bt, &periphs);
+        assert_eq!(active.len(), 4);
+        let low = lowest_peripheral(&bt, &periphs).unwrap();
+        assert_eq!(low.name, "Xbox Controller");
+        assert_eq!(low.percent, Some(15));
     }
 }

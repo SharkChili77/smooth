@@ -57,6 +57,8 @@ pub enum Msg {
     Net(os::net::Net),
     /// A Bluetooth device has connected or left.
     Device,
+    /// Battery levels of wireless peripherals (2.4 GHz, Bluetooth, USB, controllers).
+    Peripherals(Vec<smooth_core::bluetooth::Peripheral>),
     Screens(Vec<os::power::Screen>),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
     InUse(os::privacy::InUse),
@@ -314,6 +316,67 @@ pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
                 }
             };
             link.send(Msg::Stats(now, list));
+        }
+    });
+    tx
+}
+
+/// Polls wireless peripheral batteries (mice, keyboards, headsets, earbuds, controllers).
+pub fn peripherals(link: &Link) -> Sender<()> {
+    let (tx, rx) = channel::<()>();
+    let link = link.clone();
+    thread("peripherals", move || {
+        let mut poller = smooth_peripherals::Poller::new();
+        while rx.recv().is_ok() {
+            while rx.try_recv().is_ok() {}
+            let list = poller
+                .poll()
+                .into_iter()
+                .map(|d| {
+                    let kind = match d.kind {
+                        smooth_peripherals::DeviceKind::Mouse => smooth_core::bluetooth::DeviceKind::Mouse,
+                        smooth_peripherals::DeviceKind::Keyboard => smooth_core::bluetooth::DeviceKind::Keyboard,
+                        smooth_peripherals::DeviceKind::Headset => smooth_core::bluetooth::DeviceKind::Headphones,
+                        smooth_peripherals::DeviceKind::Speaker => smooth_core::bluetooth::DeviceKind::Speaker,
+                        smooth_peripherals::DeviceKind::Gamepad => smooth_core::bluetooth::DeviceKind::Gamepad,
+                        smooth_peripherals::DeviceKind::Phone => smooth_core::bluetooth::DeviceKind::Phone,
+                        smooth_peripherals::DeviceKind::Bluetooth
+                        | smooth_peripherals::DeviceKind::Laptop
+                        | smooth_peripherals::DeviceKind::Ups => smooth_core::bluetooth::DeviceKind::Other,
+                    };
+                    let connection = match d.connection {
+                        smooth_peripherals::ConnectionType::Wireless24G => smooth_core::bluetooth::Connection::Wireless24G,
+                        smooth_peripherals::ConnectionType::Bluetooth => smooth_core::bluetooth::Connection::Bluetooth,
+                        smooth_peripherals::ConnectionType::Usb => smooth_core::bluetooth::Connection::Usb,
+                        _ => smooth_core::bluetooth::Connection::Unknown,
+                    };
+                    let charging = matches!(
+                        d.status,
+                        smooth_peripherals::ChargeStatus::Charging | smooth_peripherals::ChargeStatus::Full
+                    );
+                    let sleeping = matches!(d.status, smooth_peripherals::ChargeStatus::Sleeping);
+                    let connected = !matches!(d.status, smooth_peripherals::ChargeStatus::Disconnected);
+                    let parts = d.battery_parts.map(|p| smooth_core::bluetooth::BatteryParts {
+                        left: p.left.map(|(percent, charging)| smooth_core::bluetooth::BatteryPart { percent, charging }),
+                        right: p.right.map(|(percent, charging)| smooth_core::bluetooth::BatteryPart { percent, charging }),
+                        case: p.case.map(|(percent, charging)| smooth_core::bluetooth::BatteryPart { percent, charging }),
+                    });
+                    let percent = d.percent.or_else(|| d.battery_parts.and_then(|p| p.lowest_earbud().map(|(pct, _)| pct)));
+                    smooth_core::bluetooth::Peripheral {
+                        id: d.id,
+                        name: d.name,
+                        kind,
+                        connection,
+                        percent,
+                        charging,
+                        sleeping,
+                        connected,
+                        container: 0,
+                        parts,
+                    }
+                })
+                .collect();
+            link.send(Msg::Peripherals(list));
         }
     });
     tx

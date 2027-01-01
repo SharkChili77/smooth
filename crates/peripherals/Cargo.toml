@@ -1,0 +1,13 @@
+[package]
+name = "smooth-peripherals"
+description = "Wireless mouse, headset, keyboard, controller and BLE peripheral battery protocol parsers"
+version.workspace = true
+edition = "2024"
+rust-version = "1.90"
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+smooth-core.workspace = true
+windows.workspace = true
+windows-core.workspace = true

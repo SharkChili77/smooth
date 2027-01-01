@@ -1032,3 +1032,7 @@ Length = 时长
 Agent tool paths = Agent 工具路径
 Not found yet = 暂未找到
 Double-click to open {} = 双击打开 {}
+Sleeping = 休眠中
+Wireless devices = 无线设备
+2.4 GHz = 2.4 GHz
+Case = 充电盒

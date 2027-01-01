@@ -373,6 +373,7 @@ pub enum Act {
     Wifi(bool),
     RefreshWifi,
     Bluetooth(bool),
+    RefreshPeripherals,
     Airplane(bool),
     Hotspot(bool),
     /// Connect a VPN, or let it go.
@@ -710,6 +711,7 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub mixer: bool,
     pub net: os::net::Net,
+    pub peripherals: Vec<smooth_core::bluetooth::Peripheral>,
     pub battery: Option<os::power::Battery>,
     /// Not 0 while Windows saves energy, see `Ev::Saver`.
     pub saver: u8,
@@ -935,6 +937,7 @@ impl State {
             sound: Default::default(),
             mixer: false,
             net: Default::default(),
+            peripherals: vec![],
             battery: None,
             saver: 0,
             can_hibernate: false,

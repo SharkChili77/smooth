@@ -156,6 +156,15 @@ name = "smooth-motion"
 version = "0.7.3"
 
 [[package]]
+name = "smooth-peripherals"
+version = "0.7.3"
+dependencies = [
+ "smooth-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "smooth-platform"
 version = "0.7.3"
 dependencies = [
@@ -182,6 +191,7 @@ dependencies = [
  "smooth-compose",
  "smooth-core",
  "smooth-motion",
+ "smooth-peripherals",
  "smooth-platform",
  "windows",
  "windows-core",

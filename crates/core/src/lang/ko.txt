@@ -1033,3 +1033,7 @@ Length = Length
 Agent tool paths = Agent tool paths
 Not found yet = Not found yet
 Double-click to open {} = Double-click to open {}
+Sleeping = Sleeping
+Wireless devices = Wireless devices
+2.4 GHz = 2.4 GHz
+Case = Case

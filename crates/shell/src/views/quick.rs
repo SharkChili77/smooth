@@ -2,6 +2,7 @@
 use super::bar::{battery_color, battery_glyph, device_color, device_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::bluetooth::{active_peripherals, lowest_peripheral, Connection, Peripheral};
 use smooth_core::config::{Theme, Tile};
 use smooth_core::i18n::{pair, tr};
 use smooth_core::{rect, Rect};
@@ -229,7 +230,8 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small_height(st) + drives_height(st) + foot_height(st)
         }
-        Quick::Wifi | Quick::Bluetooth => 440.0,
+        Quick::Wifi => 440.0,
+        Quick::Bluetooth => 460.0,
         Quick::Vpn => (PAD * 2.0 + 48.0 + (st.net.vpns.len() as f32 * 48.0).max(150.0) + 46.0).min(440.0),
         Quick::Tray => (PAD * 2.0 + 48.0 + every_tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
@@ -368,15 +370,24 @@ fn wide_tile(ui: &mut Ui, r: Rect, t: Tile) {
         Tile::Bluetooth => {
             let on = n.bluetooth.unwrap_or(false);
             // Of several the one that needs charging first.
-            let device = n.devices.iter().filter(|d| d.connected).min_by_key(|d| d.battery.unwrap_or(u8::MAX));
-            let device = device.map(|d| d.battery.map_or(d.name.clone(), |v| format!("{} · {}", smooth_core::i18n::percent(v), d.name)));
+            let lowest = lowest_peripheral(&n.devices, &st.peripherals);
+            let device = lowest
+                .map(|d| d.percent.map_or(d.name.clone(), |v| format!("{} · {}", smooth_core::i18n::percent(v), d.name)))
+                .or_else(|| {
+                    n.devices
+                        .iter()
+                        .filter(|d| d.connected)
+                        .min_by_key(|d| d.battery.unwrap_or(u8::MAX))
+                        .map(|d| d.battery.map_or(d.name.clone(), |v| format!("{} · {}", smooth_core::i18n::percent(v), d.name)))
+                });
             let sub = match &device {
-                _ if n.bluetooth.is_none() => tr("Not available"),
-                _ if !on => tr("Off"),
                 Some(d) => d,
+                None if n.bluetooth.is_none() => tr("Not available"),
+                None if !on => tr("Off"),
                 None => tr("On"),
             };
-            wide(ui, r, t, g::BLUETOOTH, "Bluetooth", sub, on, Act::Bluetooth(!on), n.bluetooth.map(|_| open(Quick::Bluetooth)));
+            let more = (n.bluetooth.is_some() || !st.peripherals.is_empty()).then(|| open(Quick::Bluetooth));
+            wide(ui, r, t, g::BLUETOOTH, "Bluetooth", sub, on, Act::Bluetooth(!on), more);
         }
         Tile::Sound => {
             let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
@@ -648,6 +659,29 @@ fn dial(st: &State) -> Act {
     }
 }
 
+fn peripheral_card_height(p: &Peripheral) -> f32 {
+    if p.parts.is_some() { 68.0 } else { 56.0 }
+}
+
+fn bluetooth_body_height(st: &State) -> f32 {
+    let on = st.net.bluetooth.unwrap_or(false);
+    let peripherals = active_peripherals(&st.net.devices, &st.peripherals);
+    let mut h = 0.0;
+    if !peripherals.is_empty() {
+        h += 28.0;
+        for p in &peripherals {
+            h += peripheral_card_height(p) + 6.0;
+        }
+    }
+    if on && !st.net.devices.is_empty() {
+        if h > 0.0 {
+            h += 6.0;
+        }
+        h += 28.0 + st.net.devices.len() as f32 * 48.0;
+    }
+    h
+}
+
 fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.bluetooth.unwrap_or(false);
@@ -655,12 +689,75 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let foot = a.cut_bottom(36.0);
     ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url(DEVICES.into()));
     a.cut_bottom(10.0);
-    if !on {
+    let peripherals = active_peripherals(&st.net.devices, &st.peripherals);
+    if peripherals.is_empty() && !on {
         ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
-    } else if st.net.devices.is_empty() {
+    } else if peripherals.is_empty() && st.net.devices.is_empty() {
         ui.empty(a, g::BLUETOOTH, tr("No paired devices"), "");
     } else {
-        ui.out.body = Some((a, st.net.devices.len() as f32 * 48.0));
+        ui.out.body = Some((a, bluetooth_body_height(st)));
+    }
+}
+
+fn peripheral_card(ui: &mut Ui, r: Rect, p: &Peripheral) {
+    let c = ui.c;
+    ui.card(r);
+    let mut q = r.inset(12.0, 0.0);
+    let ring = q.cut_left(36.0);
+    let pct = p.percent.unwrap_or(0);
+    let col = if p.percent.is_none() {
+        c.dim
+    } else if p.charging {
+        c.good
+    } else {
+        device_color(pct, &c)
+    };
+    let frac = if p.percent.is_some() { pct as f32 / 100.0 } else { 0.0 };
+    ui.p.ring(ring.cx(), ring.cy(), 14.0, 2.8, frac, col, c.track);
+    ui.p.icon(device_glyph(p.kind), ring, 12.0, col);
+    q.cut_left(10.0);
+
+    let pct_text = p.percent.map(smooth_core::i18n::percent).unwrap_or_else(|| "--".into());
+    let pct_w = ui.p.measure(&pct_text, 13.5, 600).max(38.0) + 4.0;
+    ui.right(&pct_text, q.cut_right(pct_w), 13.5, 600, col);
+    q.cut_right(8.0);
+
+    let conn = match p.connection {
+        Connection::Wireless24G => tr("2.4 GHz"),
+        Connection::Bluetooth => "Bluetooth",
+        Connection::Usb => "USB",
+        Connection::Unknown => "",
+    };
+    let mut meta: Vec<&str> = Vec::new();
+    if !conn.is_empty() {
+        meta.push(conn);
+    }
+    if p.charging {
+        meta.push(tr("Charging"));
+    } else if p.sleeping {
+        meta.push(tr("Sleeping"));
+    }
+    let sub = meta.join(" · ");
+    let sub_col = if p.charging { c.good } else { c.dim };
+
+    if let Some(parts) = &p.parts {
+        let mut items = Vec::new();
+        if let Some(l) = parts.left {
+            items.push(format!("L {}", smooth_core::i18n::percent(l.percent)));
+        }
+        if let Some(r_bud) = parts.right {
+            items.push(format!("R {}", smooth_core::i18n::percent(r_bud.percent)));
+        }
+        if let Some(case) = parts.case {
+            items.push(format!("{} {}", tr("Case"), smooth_core::i18n::percent(case.percent)));
+        }
+        let buds = items.join(" · ");
+        ui.text(&p.name, rect(q.x, q.y + 7.0, q.w, 19.0), 13.0, 600, c.text);
+        ui.text(&sub, rect(q.x, q.y + 26.0, q.w, 16.0), 11.5, 400, sub_col);
+        ui.text(&buds, rect(q.x, q.y + 43.0, q.w, 16.0), 11.0, 400, c.dim);
+    } else {
+        ui.text(&p.name, rect(q.x, q.y + 10.0, q.w, 19.0), 13.0, 600, c.text);
+        ui.text(&sub, rect(q.x, q.y + 30.0, q.w, 16.0), 11.5, 400, sub_col);
     }
 }
 
@@ -793,14 +890,33 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Bluetooth => {
-            for d in &st.net.devices {
-                let r = a.cut_top(48.0).inset(0.0, 2.0);
-                let (sub, col) = match st.net.asked(d) {
-                    Some(a) if !a.failed => (under_way(a.connect), c.dim),
-                    Some(a) => (if a.connect { tr("Could not connect") } else { tr("That did not work") }, c.warn),
-                    None => (if d.connected { tr("Connected") } else { tr("Paired") }, c.dim),
-                };
-                line(ui, r, (Tile::Bluetooth, device_glyph(d.kind)), &d.name, (sub, col), d.connected, d.battery, device(st, d));
+            let on = st.net.bluetooth.unwrap_or(false);
+            let peripherals = active_peripherals(&st.net.devices, &st.peripherals);
+            if !peripherals.is_empty() {
+                let mut hdr = a.cut_top(28.0).inset(4.0, 0.0);
+                let refresh = ui.icon_button(hdr.cut_right(26.0).center(26.0, 26.0), g::REFRESH, tr("Refresh"), Act::RefreshPeripherals);
+                refresh.tip = Some(tr("Refresh").into());
+                ui.text(tr("Wireless devices"), hdr, 12.5, 600, c.dim);
+                for p in &peripherals {
+                    let h = peripheral_card_height(p);
+                    peripheral_card(ui, a.cut_top(h), p);
+                    a.cut_top(6.0);
+                }
+            }
+            if on && !st.net.devices.is_empty() {
+                if !peripherals.is_empty() {
+                    a.cut_top(6.0);
+                }
+                ui.text("Bluetooth", a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+                for d in &st.net.devices {
+                    let r = a.cut_top(48.0).inset(0.0, 2.0);
+                    let (sub, col) = match st.net.asked(d) {
+                        Some(a) if !a.failed => (under_way(a.connect), c.dim),
+                        Some(a) => (if a.connect { tr("Could not connect") } else { tr("That did not work") }, c.warn),
+                        None => (if d.connected { tr("Connected") } else { tr("Paired") }, c.dim),
+                    };
+                    line(ui, r, (Tile::Bluetooth, device_glyph(d.kind)), &d.name, (sub, col), d.connected, d.battery, device(st, d));
+                }
             }
         }
         Quick::Vpn => {

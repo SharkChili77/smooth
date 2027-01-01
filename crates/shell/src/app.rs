@@ -246,6 +246,7 @@ pub struct Services {
     pub light: Sender<power::Cmd>,
     pub power: Sender<power::Pick>,
     pub stats: Sender<Option<stats::Ask>>,
+    pub peripherals: Sender<()>,
     pub clips: Sender<()>,
     pub loader: Loader,
     pub airdrop: crate::airdrop::Client,
@@ -510,6 +511,7 @@ impl App {
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
             stats: jobs::stats(&link),
+            peripherals: jobs::peripherals(&link),
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
             airdrop: crate::airdrop::start(link.clone()),
@@ -1260,7 +1262,10 @@ impl App {
             Tick::Rescan => {
                 let cmd = match self.panel() {
                     Some(What::Quick(Quick::Wifi)) => net::Cmd::Scan,
-                    Some(What::Quick(Quick::Bluetooth)) => net::Cmd::Devices,
+                    Some(What::Quick(Quick::Bluetooth)) => {
+                        let _ = self.to.peripherals.send(());
+                        net::Cmd::Devices
+                    }
                     _ => return,
                 };
                 let _ = self.to.net.send(cmd);
@@ -1275,8 +1280,9 @@ impl App {
             }
             Tick::Devices => {
                 let _ = self.to.net.send(net::Cmd::Devices);
-                // A headset only tells its battery some time after it has connected.
-                let secs = if std::mem::take(&mut self.devices.fresh) { 15 } else { 600 };
+                let _ = self.to.peripherals.send(());
+                // A headset or wireless peripheral only tells its battery some time after it wakes/connects.
+                let secs = if std::mem::take(&mut self.devices.fresh) { 15 } else { 45 };
                 self.devices.next = Instant::now() + Duration::from_secs(secs);
                 self.look_at_devices();
             }
@@ -1860,6 +1866,12 @@ impl App {
                 }
                 if st.net != n {
                     st.net = n;
+                    self.dirty |= topic::NET;
+                }
+            }
+            Msg::Peripherals(list) => {
+                if st.peripherals != list {
+                    st.peripherals = list;
                     self.dirty |= topic::NET;
                 }
             }

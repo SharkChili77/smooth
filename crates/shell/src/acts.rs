@@ -622,7 +622,12 @@ impl App {
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 self.switch(net::Cmd::BluetoothPower(on));
+                let _ = self.to.peripherals.send(());
                 self.dirty |= topic::NET;
+            }
+            Act::RefreshPeripherals => {
+                let _ = self.to.net.send(net::Cmd::Devices);
+                let _ = self.to.peripherals.send(());
             }
             Act::Device(id, connect) => {
                 let _ = self.to.net.send(net::Cmd::Ask(id, connect));
