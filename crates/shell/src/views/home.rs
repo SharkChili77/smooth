@@ -8,13 +8,13 @@ use smooth_core::i18n::{capital, pair, tr, weekday_short};
 use smooth_core::stash::StashKind;
 use smooth_core::{rect, Rect};
 
-const W: f32 = 456.0;
-const PAD: f32 = 18.0;
-/// The list under the tabs, compact so the calendar below keeps plenty of room.
-const LIST: f32 = 140.0;
-const LIST_MOST: f32 = 210.0;
+const W: f32 = 384.0;
+const PAD: f32 = 16.0;
+/// The list under the tabs, with room for notifications, to-dos, or stash.
+const LIST: f32 = 186.0;
+const LIST_MOST: f32 = 280.0;
 /// Shorter than this a list is of no use.
-const SHORT: f32 = 108.0;
+const SHORT: f32 = 120.0;
 /// A row in the list of the day, and how many of them show at once.
 const EVENT: f32 = 40.0;
 const EVENTS: usize = 4;
@@ -87,19 +87,15 @@ fn parts(st: &State, ctx: Ctx) -> Parts {
     }
     let weeks = weeks(st);
     let more = ((room - p.height(st, weeks)) / EVENT).max(0.0) as usize;
-    let min_events = if st.agenda(st.day).is_empty() && more >= 1 { 2 } else { 1 };
-    p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(min_events);
+    p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(1);
     let most = SHORT + room - p.height(st, weeks);
     // A longer list leaves the bar free, and a little air above the panel.
     let roomy = needs(st).min(LIST_MOST).min(most - crate::layout::strip(st) - 16.0);
     p.list = p.list.map(|_| most.min(LIST).max(roomy).max(SHORT));
     p
 }
-/// How tall the list has to be for all that waits there. When on Stash, keep it compact so the calendar has room.
+/// How tall the list has to be for all that waits there.
 fn needs(st: &State) -> f32 {
-    if tab(st) == Some(Tab::Stash) {
-        return LIST;
-    }
     tabs(st).into_iter().map(|t| if t == Tab::Stash { 0.0 } else { rows(st, t) as f32 * row_height(t) + if t == Tab::Todo { 42.0 } else { 34.0 } }).fold(0.0, f32::max)
 }
 /// Whether the whole month leaves no room for the lists.
