@@ -348,6 +348,7 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
+    TodoExpand(usize),
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
@@ -776,6 +777,7 @@ pub struct State {
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
+    pub expanded_todos: HashSet<usize>,
     pub stash: Stash,
     pub screen: ScreenTime,
     pub habits: Habits,
@@ -981,6 +983,7 @@ impl State {
             events: vec![],
             own: vec![],
             todos: vec![],
+            expanded_todos: Default::default(),
             stash: Default::default(),
             screen: Default::default(),
             habits: Default::default(),

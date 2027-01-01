@@ -361,6 +361,14 @@ pub fn peripherals(link: &Link) -> Sender<()> {
                         right: p.right.map(|(percent, charging)| smooth_core::bluetooth::BatteryPart { percent, charging }),
                         case: p.case.map(|(percent, charging)| smooth_core::bluetooth::BatteryPart { percent, charging }),
                     });
+                    let container = d
+                        .container_id
+                        .as_deref()
+                        .and_then(|s| {
+                            let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                            (hex.len() == 32).then(|| u128::from_str_radix(&hex, 16).ok()).flatten()
+                        })
+                        .unwrap_or(0);
                     let percent = d.percent.or_else(|| d.battery_parts.and_then(|p| p.lowest_earbud().map(|(pct, _)| pct)));
                     smooth_core::bluetooth::Peripheral {
                         id: d.id,
@@ -371,7 +379,7 @@ pub fn peripherals(link: &Link) -> Sender<()> {
                         charging,
                         sleeping,
                         connected,
-                        container: 0,
+                        container,
                         parts,
                     }
                 })

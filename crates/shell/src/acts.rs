@@ -471,8 +471,20 @@ impl App {
             Act::TodoDelete(i) => {
                 if i < self.st.todos.len() {
                     self.st.todos.remove(i);
+                    self.st.expanded_todos = self
+                        .st
+                        .expanded_todos
+                        .iter()
+                        .filter_map(|&idx| if idx == i { None } else if idx > i { Some(idx - 1) } else { Some(idx) })
+                        .collect();
                 }
                 self.todos_changed();
+            }
+            Act::TodoExpand(i) => {
+                if !self.st.expanded_todos.remove(&i) {
+                    self.st.expanded_todos.insert(i);
+                }
+                self.dirty |= topic::LISTS;
             }
             Act::Agent(id) => {
                 if self.st.toast.as_ref().is_some_and(|t| t.to == To::Thread(id.clone())) {

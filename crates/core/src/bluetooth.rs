@@ -186,17 +186,59 @@ fn same_peripheral(a: &Peripheral, b: &Bluetooth) -> bool {
     !an.is_empty() && an == bn
 }
 
+fn same_name_peripheral(a: &Peripheral, b: &Peripheral) -> bool {
+    if a.container != 0 && b.container != 0 && a.container == b.container {
+        return true;
+    }
+    let an = a.name.trim().to_lowercase();
+    let bn = b.name.trim().to_lowercase();
+    !an.is_empty() && an == bn && (a.kind == b.kind || a.kind == DeviceKind::Other || b.kind == DeviceKind::Other)
+}
+
+fn peripheral_rank(p: &Peripheral) -> (bool, bool, bool, bool, u8) {
+    // Higher priority: connected (non-sleeping), has percent, charging, lower stale cache on ties.
+    (
+        p.connected && !p.sleeping,
+        p.percent.is_some(),
+        p.charging,
+        p.container != 0,
+        u8::MAX - p.percent.unwrap_or(u8::MAX),
+    )
+}
+
 /// Active wireless peripherals merged with Bluetooth battery devices, deduplicated and sorted by lowest battery first.
 pub fn active_peripherals(bt: &[Bluetooth], peripherals: &[Peripheral]) -> Vec<Peripheral> {
-    let mut out: Vec<Peripheral> = peripherals
-        .iter()
-        .filter(|p| p.connected || (p.sleeping && p.percent.is_some()))
-        .cloned()
-        .collect();
+    let mut out: Vec<Peripheral> = Vec::new();
+    for p in peripherals.iter().filter(|p| p.connected || (p.sleeping && p.percent.is_some())) {
+        if let Some(existing) = out.iter_mut().find(|e| same_name_peripheral(e, p)) {
+            if peripheral_rank(p) > peripheral_rank(existing) {
+                let mut merged = p.clone();
+                if merged.parts.is_none() {
+                    merged.parts = existing.parts;
+                }
+                if merged.container == 0 {
+                    merged.container = existing.container;
+                }
+                *existing = merged;
+            } else {
+                if existing.parts.is_none() {
+                    existing.parts = p.parts;
+                }
+                if existing.container == 0 {
+                    existing.container = p.container;
+                }
+            }
+        } else {
+            out.push(p.clone());
+        }
+    }
 
     for b in bt.iter().filter(|d| d.connected) {
         if let Some(existing) = out.iter_mut().find(|p| same_peripheral(p, b)) {
-            if existing.percent.is_none() {
+            if b.battery.is_some() && !existing.charging {
+                // Windows Bluetooth battery reading is often fresher than cached PnP properties.
+                existing.percent = b.battery;
+            } else if existing.percent.is_none() {
                 existing.percent = b.battery;
             }
             if existing.kind == DeviceKind::Other && b.kind != DeviceKind::Other {
@@ -360,5 +402,31 @@ mod tests {
         let low = lowest_peripheral(&bt, &periphs).unwrap();
         assert_eq!(low.name, "Xbox Controller");
         assert_eq!(low.percent, Some(15));
+    }
+    #[test]
+    fn active_peripherals_deduplicates_same_name_peripherals() {
+        let periphs = [
+            Peripheral {
+                id: "bt:a".into(),
+                name: "鲨鱼的iPhone".into(),
+                kind: DeviceKind::Phone,
+                connection: Connection::Bluetooth,
+                percent: Some(60),
+                connected: true,
+                ..Default::default()
+            },
+            Peripheral {
+                id: "bt:b".into(),
+                name: "鲨鱼的iPhone".into(),
+                kind: DeviceKind::Phone,
+                connection: Connection::Bluetooth,
+                percent: Some(53),
+                connected: true,
+                ..Default::default()
+            },
+        ];
+        let active = active_peripherals(&[], &periphs);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].percent, Some(53));
     }
 }

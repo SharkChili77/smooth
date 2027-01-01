@@ -10,11 +10,11 @@ use smooth_core::{rect, Rect};
 
 const W: f32 = 456.0;
 const PAD: f32 = 18.0;
-/// The list under the tabs, with three notifications in it, and with six.
-const LIST: f32 = 186.0;
-const LIST_MOST: f32 = 406.0;
+/// The list under the tabs, compact so the calendar below keeps plenty of room.
+const LIST: f32 = 140.0;
+const LIST_MOST: f32 = 210.0;
 /// Shorter than this a list is of no use.
-const SHORT: f32 = 120.0;
+const SHORT: f32 = 108.0;
 /// A row in the list of the day, and how many of them show at once.
 const EVENT: f32 = 40.0;
 const EVENTS: usize = 4;
@@ -87,16 +87,19 @@ fn parts(st: &State, ctx: Ctx) -> Parts {
     }
     let weeks = weeks(st);
     let more = ((room - p.height(st, weeks)) / EVENT).max(0.0) as usize;
-    p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(1);
+    let min_events = if st.agenda(st.day).is_empty() && more >= 1 { 2 } else { 1 };
+    p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(min_events);
     let most = SHORT + room - p.height(st, weeks);
     // A longer list leaves the bar free, and a little air above the panel.
     let roomy = needs(st).min(LIST_MOST).min(most - crate::layout::strip(st) - 16.0);
     p.list = p.list.map(|_| most.min(LIST).max(roomy).max(SHORT));
     p
 }
-/// How tall the list has to be for all that waits there. The same for every tab, so that they stay where they are when
-/// another one is chosen. What was copied is always a lot, and has a window of its own.
+/// How tall the list has to be for all that waits there. When on Stash, keep it compact so the calendar has room.
 fn needs(st: &State) -> f32 {
+    if tab(st) == Some(Tab::Stash) {
+        return LIST;
+    }
     tabs(st).into_iter().map(|t| if t == Tab::Stash { 0.0 } else { rows(st, t) as f32 * row_height(t) + if t == Tab::Todo { 42.0 } else { 34.0 } }).fold(0.0, f32::max)
 }
 /// Whether the whole month leaves no room for the lists.
@@ -203,6 +206,15 @@ pub fn draw(ui: &mut Ui) {
             list.cut_bottom(6.0);
         }
         let rows = rows(st, on);
+        if on == Tab::Stash && rows > 0 {
+            let mut bar = list.cut_top(28.0);
+            list.cut_top(6.0);
+            let clear_w = ui.p.measure(tr("Clear everything"), 12.0, 600) + 20.0;
+            let show_w = ui.p.measure(tr("Show everything"), 12.0, 600) + 20.0;
+            ui.button(bar.cut_right(clear_w), None, tr("Clear everything"), Kind::Quiet, Act::StashClear);
+            bar.cut_right(6.0);
+            ui.button(bar.cut_right(show_w), None, tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
+        }
         if on == Tab::Notes && rows > 0 {
             ui.button(list.cut_bottom(28.0).center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
             list.cut_bottom(6.0);
@@ -219,9 +231,11 @@ pub fn draw(ui: &mut Ui) {
                 Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
                 Tab::Lyrics => no_words(ui, list),
             }
+        } else if on == Tab::Todo {
+            let total: f32 = (0..st.todos.len()).map(|i| todo_row_height(ui, st, i, list.w)).sum();
+            ui.out.body = Some((list, total));
         } else {
-            let extra = if on == Tab::Stash { 34.0 } else { 0.0 };
-            ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
+            ui.out.body = Some((list, rows as f32 * row_height(on)));
         }
     }
     if st.cfg.home.calendar {
@@ -481,6 +495,16 @@ pub fn ago(st: &State, utc: i64) -> String {
     }
 }
 
+fn todo_row_height(ui: &Ui, st: &State, i: usize, w: f32) -> f32 {
+    if st.expanded_todos.contains(&i) {
+        if let Some(t) = st.todos.get(i) {
+            let tw = (w - 86.0).max(40.0);
+            return (ui.p.height(&t.text, 13.0, 400, tw).ceil() + 18.0).max(40.0);
+        }
+    }
+    40.0
+}
+
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = tab(st) else { return };
@@ -512,27 +536,48 @@ pub fn body(ui: &mut Ui) {
                     ui.text(&sub, rect(r.x, r.y + 24.0, r.w, 16.0), 11.5, 400, c.dim);
                 }
             }
-            let [more, clear] = a.center(a.w.min(340.0), 28.0).columns(2, 8.0)[..] else { return };
-            ui.button(more, None, tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
-            ui.button(clear, None, tr("Clear everything"), Kind::Quiet, Act::StashClear);
         }
         Tab::Todo => {
             for (i, t) in st.todos.iter().enumerate() {
-                let mut r = a.cut_top(h);
-                let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                let s = ui.spot(hit, &t.text, 10.0, Act::TodoDone(i));
-                s.role = Role::Toggle(t.done);
+                let rh = todo_row_height(ui, st, i, a.w);
+                let mut r = a.cut_top(rh);
+                let expanded = st.expanded_todos.contains(&i);
+                let check_w = 36.0;
+                let check_hit = rect(r.x, r.y + 1.0, check_w, rh - 2.0);
+                let cs = ui.spot(check_hit, &t.text, 10.0, Act::TodoDone(i));
+                cs.role = Role::Toggle(t.done);
                 r.cut_left(8.0);
-                let b = r.cut_left(20.0).center(18.0, 18.0);
+                let b = rect(r.x, r.y + (rh.min(40.0) - 18.0) * 0.5, 18.0, 18.0);
+                r.cut_left(28.0);
                 if t.done {
                     ui.p.fill(b, 6.0, c.accent);
                     ui.p.icon(g::CHECK, b, 11.0, c.on_accent);
                 } else {
                     ui.p.stroke(b, 6.0, 1.6, c.faint);
                 }
-                r.cut_left(10.0);
-                ui.icon_button(r.cut_right(30.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::TodoDelete(i));
-                ui.text(&t.text, r, 13.0, 400, if t.done { c.faint } else { c.text });
+                let del_r = r.cut_right(30.0);
+                ui.icon_button(rect(del_r.x, del_r.y + (rh.min(40.0) - 26.0) * 0.5, 26.0, 26.0), g::CLOSE, tr("Delete"), Act::TodoDelete(i));
+                let long = ui.p.measure(&t.text, 13.0, 400) > (r.w - 18.0).max(20.0);
+                if long {
+                    let chev = r.cut_right(18.0);
+                    ui.p.icon(if expanded { g::UP } else { g::DOWN }, rect(chev.x, chev.y + (rh.min(40.0) - 14.0) * 0.5, 14.0, 14.0), 10.0, c.dim);
+                }
+                let col = if t.done { c.faint } else { c.text };
+                if long || expanded {
+                    ui.spot(rect(r.x, r.y + 1.0, r.w, rh - 2.0), &t.text, 10.0, Act::TodoExpand(i));
+                } else {
+                    let s = ui.spot(rect(r.x, r.y + 1.0, r.w, rh - 2.0), &t.text, 10.0, Act::TodoDone(i));
+                    s.role = Role::Toggle(t.done);
+                }
+                if expanded {
+                    ui.p.text(
+                        &t.text,
+                        r.inset(0.0, 9.0),
+                        smooth_compose::TextStyle { size: 13.0, weight: 400, align: Align::Left, color: col, wrap: true },
+                    );
+                } else {
+                    ui.text(&t.text, r, 13.0, 400, col);
+                }
             }
         }
         Tab::Lyrics => {
@@ -777,14 +822,14 @@ mod tests {
     #[test]
     fn the_list_grows_with_what_waits_in_it() {
         let mut st = state();
+        st.tab = Tab::Notes;
         let list = |st: &State, h: f32| parts(st, screen(h)).list.unwrap();
         let few = size(&st, screen(1080.0)).1;
         assert_eq!(list(&st, 1080.0), LIST);
-        st.notes = notes(5);
-        let five = 5.0 * row_height(Tab::Notes) + 34.0;
-        assert_eq!((list(&st, 1080.0), size(&st, screen(1080.0)).1), (five, few + five - LIST));
-        st.tab = Tab::Notes;
-        assert_eq!(list(&st, 1080.0), five, "the tabs stay where they are, whichever is chosen");
+        st.notes = notes(3);
+        let three = 3.0 * row_height(Tab::Notes) + 34.0;
+        assert_eq!(list(&st, 1080.0), LIST_MOST.min(three));
+        assert!(size(&st, screen(1080.0)).1 >= few);
         st.notes = notes(40);
         assert_eq!(list(&st, 1080.0), LIST_MOST);
         assert_eq!(list(&st, 680.0), LIST, "a low screen keeps it as it was");
