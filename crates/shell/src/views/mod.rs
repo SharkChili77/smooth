@@ -189,7 +189,15 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
                 }
             } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
-        What::Island(I::AirDrop) if st.airdrop.drop_hover == Some(monitor) => ("AirDropOrb".into(), String::new()),
+        What::Island(I::AirDrop) if st.airdrop.drop_hover == Some(monitor) => (
+            "AirDropOrb".into(),
+            format!(
+                "{}-{}-{}",
+                st.airdrop.pending_files.len(),
+                st.airdrop.shift_batch == Some(monitor),
+                st.airdrop.absorb_until.is_some()
+            ),
+        ),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
         What::Home => (format!("home{}{:?}", st.study.picker, st.study.done), format!("{:?}", st.tab)),

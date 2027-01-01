@@ -166,36 +166,61 @@ pub fn draw(ui: &mut Ui, i: Island) {
     island(&mut Flow::new(Some(ui), sh, st, ctx, i), st, ctx, i);
 }
 
-/// The glass itself springs into a sphere. A rounded drop and two glints
-/// stay inside the rim while the previous capsule lettering fades out.
+/// The glass itself springs into a pure crystal iOS liquid-glass sphere that
+/// absorbs dragged files cleanly without any opaque droplet graphic inside.
 fn drop_orb(ui: &Ui) {
-    let (p, c) = (&ui.p, ui.c);
+    let (p, c, ad) = (&ui.p, ui.c, &ui.st.airdrop);
     let a = p.area();
     let d = a.w.min(a.h);
     let r = a.center(d, d);
-    let edge = c.accent.mix(Color::WHITE, 0.48);
-    p.fill_gradient(r, d / 2.0, &[(0.0, edge.alpha(0.48)), (0.53, c.accent.alpha(0.22)), (1.0, c.accent.alpha(0.56))], false);
-    p.stroke(r.inset(1.5, 1.5), d / 2.0 - 1.5, 1.2, edge.alpha(0.88));
+    let (cx, cy) = (r.cx(), r.cy());
+    let count = ad.pending_files.len();
+    let absorbing = ad.absorb_until.is_some();
+    let batching = count > 0 && (ad.shift_batch.is_some() || absorbing);
 
-    // Two mirrored cubic splines give the drop a soft tip and a full belly.
-    let mut half = Vec::with_capacity(41);
-    for i in 0..=40 {
-        let t = i as f32 / 40.0;
-        let u = 1.0 - t;
-        let x = 3.0 * t * u * (0.105 * u + 0.71 * t);
-        let y = 0.075 * u * u * (u + 3.0 * t) + t * t * (0.905 * t + 3.0 * 0.905 * u);
-        half.push((d * (0.5 + x), d * y));
+    // Keep the lens center clear so live composition blur and refraction shine
+    // through like iOS Liquid Glass; reserve subtle tints for the dome edges.
+    let sheen_top = Color::WHITE.alpha(if c.dark { 0.14 } else { 0.34 });
+    let sheen_mid = Color::WHITE.alpha(if c.dark { 0.015 } else { 0.05 });
+    let edge_tint = c.accent.mix(Color::WHITE, if c.dark { 0.36 } else { 0.45 });
+    let bounce_bot = edge_tint.alpha(if absorbing { 0.24 } else if c.dark { 0.12 } else { 0.16 });
+    p.fill_gradient(
+        r,
+        d / 2.0,
+        &[(0.0, sheen_top), (0.36, sheen_mid), (0.76, sheen_mid), (1.0, bounce_bot)],
+        false,
+    );
+
+    // Fresnel glass perimeter + top-left specular meniscus + lower counter-glint.
+    let rim_col = Color::WHITE.mix(c.accent, if absorbing || batching { 0.45 } else { 0.18 });
+    p.stroke(r.inset(0.8, 0.8), d / 2.0 - 0.8, 1.15, rim_col.alpha(if c.dark { 0.42 } else { 0.78 }));
+    p.arc(cx, cy, d * 0.448, 1.7, 0.84, 1.04, Color::WHITE.alpha(if c.dark { 0.66 } else { 0.92 }));
+    p.arc(cx, cy, d * 0.432, 2.8, 0.88, 1.12, Color::WHITE.alpha(if c.dark { 0.12 } else { 0.24 }));
+    p.arc(cx, cy, d * 0.448, 1.25, 0.36, 0.54, edge_tint.alpha(if c.dark { 0.44 } else { 0.58 }));
+
+    // Concentric optical absorption field ring inside the glass sphere.
+    let inner_alpha = if absorbing || ad.shift_batch.is_some() { 0.56 } else if c.dark { 0.20 } else { 0.32 };
+    let inner_col = if absorbing || batching {
+        c.accent.mix(Color::WHITE, 0.38).alpha(inner_alpha)
+    } else {
+        Color::WHITE.alpha(inner_alpha)
+    };
+    p.arc(cx, cy, d * 0.325, if absorbing { 1.5 } else { 0.95 }, 0.0, 1.0, inner_col);
+
+    // Minimalist center icon; while Shift-batching or absorbing, float "+N" neatly inside the glass.
+    let glyph_col = if c.dark {
+        Color::WHITE.mix(c.accent, 0.24).alpha(0.95)
+    } else {
+        c.accent.mix(c.text, 0.24).alpha(0.94)
+    };
+    if batching {
+        p.icon(g::AIRDROP, r.center(d * 0.34, d * 0.34).offset(0.0, -d * 0.115), d * 0.22, glyph_col.alpha(0.92));
+        let badge = format!("+{count}");
+        let badge_col = if c.dark { Color::WHITE } else { c.accent.mix(c.text, 0.35) };
+        ui.center(&badge, rect(r.x + 8.0, cy + d * 0.02, d - 16.0, d * 0.26), d * 0.175, 700, badge_col);
+    } else {
+        p.icon(g::AIRDROP, r.center(d * 0.44, d * 0.44), d * 0.27, glyph_col);
     }
-    let mut outline = half.clone();
-    outline.extend(half[1..40].iter().rev().map(|&(x, y)| (d - x, y)));
-    let path = [outline];
-    p.contours(&path, r, c.accent);
-    p.contours_stroke(&path, r, 1.0, edge.alpha(0.9));
-    let (x, y) = (r.cx(), r.y + d * 0.57);
-    p.arc(x, y, d * 0.285, d * 0.033, 0.72, 0.855, Color::WHITE.alpha(0.61));
-    p.circle(x - d * 0.266, y + d * 0.10, d * 0.018, Color::WHITE.alpha(0.7));
-    p.arc(x, y, d * 0.30, 1.0, 0.25, 0.50, edge.alpha(0.62));
-    p.icon(g::AIRDROP, r.center(d * 0.52, d * 0.52).offset(0.0, d * 0.07), d * 0.31, c.on_accent);
 }
 
 /// The meters, which need no new picture while what they say stays the same.
@@ -2740,6 +2765,13 @@ mod tests {
         assert_eq!(crate::views::size(&st, &sh, other, &capsule), idle_sz);
         let out = easel.draw(&st, ctx, orb, |ui| draw(ui, Island::AirDrop));
         assert!(out.spots.iter().any(|s| matches!(s.act, Act::Toggle(What::Widget(Island::AirDrop)))));
+        st.airdrop.shift_batch = Some(ctx.monitor);
+        st.airdrop.queue_drop(vec![r"C:\tmp\a.jpg".into(), r"C:\tmp\b.jpg".into()]);
+        st.airdrop.record_absorb(Some((960.0, 1030.0)), None);
+        let batch_out = easel.draw(&st, ctx, orb, |ui| draw(ui, Island::AirDrop));
+        assert!(batch_out.spots.iter().any(|s| matches!(s.act, Act::Toggle(What::Widget(Island::AirDrop)))));
+        st.airdrop.shift_batch = None;
+        st.airdrop.pending_files.clear();
         st.airdrop.drop_hover = None;
         assert_eq!(crate::views::size(&st, &sh, ctx, &capsule), idle_sz);
 

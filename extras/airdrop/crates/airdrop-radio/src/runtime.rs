@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Smooth AirDrop, 2027-01-01. See NOTICE.md for provenance.
-//! Runtime asset discovery for `nekodrop-radio-rtl.exe`, `awdld.exe`, and `wintun.dll`.
+//! Runtime asset discovery for `nekodrop-radio*.exe`, `awdld.exe`, and `wintun.dll`.
 
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeAssets {
     pub root: PathBuf,
-    pub radio_rtl: PathBuf,
+    pub radio_dir: PathBuf,
     pub awdld: PathBuf,
     pub wintun: PathBuf,
 }
 
 impl RuntimeAssets {
+    pub fn radio_exe(&self, exe_name: &str) -> Option<PathBuf> {
+        let p = self.radio_dir.join(exe_name);
+        p.is_file().then_some(p)
+    }
+
     pub fn discover(explicit_dir: Option<&Path>) -> Result<Self, String> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(p) = explicit_dir {
@@ -31,19 +36,26 @@ impl RuntimeAssets {
         }
 
         for root in candidates {
-            let radio_rtl = root.join("radio").join("nekodrop-radio-rtl.exe");
+            let radio_dir = root.join("radio");
             let awdld = root.join("awdl").join("awdld.exe");
             let wintun = root.join("awdl").join("wintun.dll");
-            if radio_rtl.is_file() && awdld.is_file() && wintun.is_file() {
+            let has_radio_exe = std::fs::read_dir(&radio_dir).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy().to_ascii_lowercase();
+                    s.starts_with("nekodrop-radio") && s.ends_with(".exe") && entry.path().is_file()
+                })
+            });
+            if has_radio_exe && awdld.is_file() && wintun.is_file() {
                 return Ok(Self {
                     root,
-                    radio_rtl,
+                    radio_dir,
                     awdld,
                     wintun,
                 });
             }
         }
 
-        Err("Missing NekoDrop RTL radio, awdld or Wintun runtime".into())
+        Err("Missing NekoDrop radio backend, awdld or Wintun runtime".into())
     }
 }

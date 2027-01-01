@@ -409,6 +409,10 @@ impl App {
                         let r = surface.rect;
                         Some(((x - r.x) / r.w.max(1.0), (y - r.y) / r.h.max(1.0), r.w / r.h.max(1.0)))
                     }
+                    (_, Some((x, y))) if *id == Island::AirDrop && self.dropping && self.st.airdrop.drop_hover == Some(self.screens[n].m.id) => {
+                        let r = surface.rect;
+                        Some((((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0), ((y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0), r.w / r.h.max(1.0)))
+                    }
                     _ => None,
                 };
                 let _ = surface.glass.reflect(point);
@@ -2389,12 +2393,21 @@ impl App {
                 }
                 self.point(n, Some((x, y)));
                 let goal = self.goal(n, x, y, load);
-                let hover = (goal == Some(Goal::AirDrop)).then_some(self.screens[n].m.id);
+                let shift_now = win::shift_held() || crate::drop::shift();
+                let hover = (goal == Some(Goal::AirDrop))
+                    .then_some(self.screens[n].m.id)
+                    .or_else(|| self.st.airdrop.shift_batch.filter(|&m| m == self.screens[n].m.id))
+                    .or_else(|| self.st.airdrop.absorb_until.and(self.st.airdrop.drop_hover).filter(|&m| m == self.screens[n].m.id));
+                let orb_text = if shift_now || self.st.airdrop.shift_batch.is_some() {
+                    crate::airdrop::t("继续拖入 · 松开 Shift 集中投送", "Drop to add · release Shift to send")
+                } else {
+                    crate::airdrop::t("隔空投送（按住 Shift 可连续吸入）", "AirDrop (hold Shift to batch)")
+                };
                 drop::hint(goal.map(|g| match g {
                     Goal::Bin => Hint { does: Does::Move, text: tr("Recycle Bin").into() },
                     Goal::Pin(_) => Hint { does: Does::Link, text: tr("Pin to the bar").into() },
                     Goal::Open(id) => Hint { does: Does::Copy, text: tr("Open with {}").replace("{}", &self.st.app_name(&id)) },
-                    Goal::AirDrop => Hint { does: Does::Copy, text: crate::airdrop::t("隔空投送", "AirDrop").into() },
+                    Goal::AirDrop => Hint { does: Does::Copy, text: orb_text.into() },
                 }));
                 let hit = self.screens[n].hit(&self.st, x, y);
                 if std::mem::replace(&mut self.st.airdrop.drop_hover, hover) != hover {
@@ -2412,7 +2425,8 @@ impl App {
             }
             None => {
                 drop::hint(None);
-                if self.st.airdrop.drop_hover.take().is_some() {
+                let keep_orb = self.st.airdrop.shift_batch.is_some() || self.st.airdrop.absorb_until.is_some();
+                if !keep_orb && self.st.airdrop.drop_hover.take().is_some() {
                     self.dirty |= crate::views::topic::AIRDROP;
                 }
                 self.point(n, None);
@@ -2459,26 +2473,25 @@ impl App {
     pub fn dropped(&mut self, h: isize, load: Load, at: (i32, i32), files: Vec<String>, pictures: Vec<Vec<u8>>, text: Option<String>) {
         use smooth_core::stash::StashKind;
         let dropped_screen = self.index(h);
-        let goal = dropped_screen.and_then(|n| {
-            let (x, y) = self.screens[n].desktop_point(at.0, at.1);
-            self.goal(n, x, y, load)
-        });
-        self.dragged(h, load, None);
-        if self.st.airdrop.drag_image.take().is_some() { self.dirty |= topic::AIRDROP; }
+        let point_dips = dropped_screen.map(|n| self.screens[n].desktop_point(at.0, at.1));
+        let goal = dropped_screen.zip(point_dips).and_then(|(n, (x, y))| self.goal(n, x, y, load));
         if goal == Some(Goal::AirDrop) {
+            let shift_now = win::shift_held() || crate::drop::shift();
             let send_files = if !files.is_empty() {
                 files
             } else {
                 crate::airdrop::stage_pictures_to_temp(&pictures)
             };
             if !send_files.is_empty() {
-                let (monitor, from) = dropped_screen
-                    .map(|n| (self.screens[n].m.id, self.screens[n].island(Island::AirDrop)))
-                    .unwrap_or((0, None));
-                self.airdrop_drop(send_files, monitor, from);
+                let monitor = dropped_screen.map_or(self.st.monitor, |n| self.screens[n].m.id);
+                self.airdrop_orb_drop(send_files, monitor, point_dips, shift_now);
             }
+            self.dragged(h, load, None);
+            if self.st.airdrop.drag_image.take().is_some() { self.dirty |= topic::AIRDROP; }
             return;
         }
+        self.dragged(h, load, None);
+        if self.st.airdrop.drag_image.take().is_some() { self.dirty |= topic::AIRDROP; }
         match goal.filter(|_| !files.is_empty()) {
             Some(Goal::Bin) => return self.recycle(files),
             Some(Goal::Open(id)) => return self.open_files(id, files),

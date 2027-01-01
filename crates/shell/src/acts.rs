@@ -147,6 +147,11 @@ impl App {
                 taskbar::open_start();
             }
             Act::Toggle(w) => {
+                if w == What::Widget(smooth_core::config::Island::AirDrop) {
+                    self.st.airdrop.shift_batch = None;
+                    self.st.airdrop.drop_hover = None;
+                    self.st.airdrop.absorb_until = None;
+                }
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
@@ -889,6 +894,9 @@ impl App {
             }
             Act::AirDropClearPending => {
                 self.st.airdrop.pending_files.clear();
+                self.st.airdrop.shift_batch = None;
+                self.st.airdrop.drop_hover = None;
+                self.st.airdrop.absorb_until = None;
                 self.dirty |= topic::AIRDROP;
             }
             Act::AirDropClearHistory => {

@@ -837,6 +837,13 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: t.x + t.w * ax, Y: t.y + t.h * ay, Z: 0.0 })?;
         scale(&self.root, Some(0.88), 1.0, Some(on), Duration::ZERO)
     }
+    /// Center-origin liquid squeeze and spring rebound when the orb absorbs dropped files.
+    pub fn absorb(&self, on: Option<Spring>) -> Result<()> {
+        let Some(on) = on else { return Ok(()) };
+        let r = self.target().rect;
+        self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+        scale(&self.root, Some(0.84), 1.0, Some(on), Duration::ZERO)
+    }
     /// Tactile recoil when a floating card peels away from this capsule.
     pub fn recoil(&self, on: Option<Spring>) -> Result<()> {
         let Some(on) = on else { return Ok(()) };

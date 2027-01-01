@@ -71,7 +71,7 @@ fn init_logger(verbose: bool) {
 fn print_help() {
     println!(
         "\
-airdrop-send - 精简版 Rust AirDrop 发送端（针对 Realtek RTL8852CE 优化）
+airdrop-send - 精简版 Rust AirDrop 发送端（支持多款 Intel / Realtek / MediaTek / Qualcomm / USB 无线网卡）
 
 用法:
   airdrop-send status [--json] [--runtime-dir DIR]
@@ -673,7 +673,7 @@ async fn run_daemon_session(
                         if on {
                             auto_handback_on_terminal = false;
                             if active.is_none() {
-                                sink.emit(&json!({"event": "warn", "detail": "正在开启常驻接管，绑定 RTL8852CE 隔空投送链路…"}));
+                                sink.emit(&json!({"event": "warn", "detail": "正在开启常驻接管，绑定无线隔空投送链路…"}));
                                 match ensure_active(
                                     &assets,
                                     &handback_tx,
@@ -724,7 +724,7 @@ async fn run_daemon_session(
                         }
                         log::info!("daemon command: scan");
                         if active.is_none() {
-                            sink.emit(&json!({"event": "warn", "detail": "正在按需接管 RTL8852CE 网卡并启动 AWDL…"}));
+                            sink.emit(&json!({"event": "warn", "detail": "正在按需接管无线网卡并启动 AWDL…"}));
                             match ensure_active(
                                 &assets,
                                 &handback_tx,
@@ -769,7 +769,7 @@ async fn run_daemon_session(
                         };
                         log::info!("daemon send id={id} count={}", files.len());
                         if active.is_none() {
-                            sink.emit(&json!({"event": "warn", "detail": "正在按需接管 RTL8852CE 网卡准备发送…"}));
+                            sink.emit(&json!({"event": "warn", "detail": "正在按需接管无线网卡准备发送…"}));
                             match ensure_active(
                                 &assets,
                                 &handback_tx,

@@ -116,6 +116,7 @@ pub enum Tick {
     Towns,
     Rescan,
     AirDropDrag,
+    AirDropOrb,
     AirDrop,
     /// Switch night light, once the clicks have stopped.
     Night,
@@ -1126,6 +1127,34 @@ impl App {
                 if self.st.airdrop.drag_image.is_some_and(win::drag_image_visible) {
                     self.after(Tick::AirDropDrag, 32);
                 } else if self.st.airdrop.drag_image.take().is_some() {
+                    self.dirty |= topic::AIRDROP;
+                }
+            }
+            Tick::AirDropOrb => {
+                let mut dirty = false;
+                if self.st.airdrop.absorb_until.is_some_and(|t| Instant::now() >= t) {
+                    self.st.airdrop.absorb_until = None;
+                    dirty = true;
+                }
+                if let Some(monitor) = self.st.airdrop.shift_batch {
+                    let shift_down = win::shift_held() || (self.dropping && crate::drop::shift());
+                    if shift_down || self.dropping {
+                        self.after(Tick::AirDropOrb, 32);
+                    } else {
+                        self.st.airdrop.shift_batch = None;
+                        self.st.airdrop.absorb_until = None;
+                        self.st.airdrop.drop_hover = None;
+                        self.commit_airdrop_batch(monitor);
+                        dirty = true;
+                    }
+                } else if self.st.airdrop.absorb_until.is_some() {
+                    self.after(Tick::AirDropOrb, 32);
+                } else if !self.dropping && self.st.airdrop.drop_hover.is_some() {
+                    let m = self.st.airdrop.drop_hover.take().unwrap_or(self.st.monitor);
+                    self.commit_airdrop_batch(m);
+                    dirty = true;
+                }
+                if dirty {
                     self.dirty |= topic::AIRDROP;
                 }
             }
@@ -2348,6 +2377,8 @@ impl App {
     }
     fn build(&mut self) -> Result<()> {
         self.st.airdrop.drop_hover = None;
+        self.st.airdrop.shift_batch = None;
+        self.st.airdrop.absorb_until = None;
         self.st.airdrop.drag_image = None;
         self.dropping = false;
         self.screens.clear();
@@ -4423,6 +4454,45 @@ impl App {
     fn track_explorer_drag(&mut self, h: isize) {
         self.st.airdrop.drag_image = Some(h);
         self.after(Tick::AirDropDrag, 32);
+        self.dirty |= topic::AIRDROP;
+    }
+
+    pub fn airdrop_orb_drop(&mut self, files: Vec<String>, monitor: isize, at: Option<(f32, f32)>, shift: bool) {
+        if files.is_empty() || !self.st.airdrop.queue_drop(files) {
+            return;
+        }
+        self.st.airdrop.history_page = false;
+        self.st.airdrop.flash_done = None;
+        self.st.airdrop.drop_hover = Some(monitor);
+        if self.st.airdrop.active.is_none() && self.st.airdrop.phase != crate::airdrop::AirDropPhase::Scanning {
+            self.airdrop_scan();
+        }
+        let was_batching = self.st.airdrop.shift_batch.is_some();
+        if shift {
+            self.st.airdrop.shift_batch = Some(monitor);
+            self.st.airdrop.record_absorb(at, Some(Instant::now() + Duration::from_millis(260)));
+            self.after(Tick::AirDropOrb, 32);
+        } else {
+            self.st.airdrop.shift_batch = None;
+            let hold = Duration::from_millis(if was_batching { 200 } else { 220 });
+            self.st.airdrop.record_absorb(at, Some(Instant::now() + hold));
+            self.after(Tick::AirDropOrb, hold.as_millis() as u64);
+        }
+        self.dirty |= topic::AIRDROP;
+    }
+
+    pub fn commit_airdrop_batch(&mut self, monitor: isize) {
+        if self.st.airdrop.pending_files.is_empty() {
+            self.dirty |= topic::AIRDROP;
+            return;
+        }
+        self.st.airdrop.history_page = false;
+        self.st.airdrop.flash_done = None;
+        if self.st.airdrop.active.is_none() && self.st.airdrop.phase != crate::airdrop::AirDropPhase::Scanning {
+            self.airdrop_scan();
+        }
+        let from = self.screens.iter().find(|s| s.m.id == monitor).and_then(|s| s.island(Island::AirDrop));
+        self.open(What::Widget(Island::AirDrop), Some(monitor), from);
         self.dirty |= topic::AIRDROP;
     }
 

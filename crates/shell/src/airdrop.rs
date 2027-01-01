@@ -210,8 +210,16 @@ pub struct AirDropState {
     pub drag_image: Option<isize>,
     /// Monitor with a confirmed, supported OLE payload over AirDrop.
     pub drop_hover: Option<isize>,
+    /// Monitor locked into Shift multi-drop batch collection on the glass orb.
+    pub shift_batch: Option<isize>,
     /// First point on this screen, in DIPs. Do not chase each DragOver.
     pub drop_entry: (f32, f32),
+    /// Incremented whenever the orb swallows a dropped batch (drives bounce & inward wave).
+    pub absorb_seq: u64,
+    /// Last drop point in screen-local DIPs for directional inward absorption.
+    pub absorb_at: Option<(f32, f32)>,
+    /// Brief visual swallow hold on normal single drop before handing off to the panel.
+    pub absorb_until: Option<Instant>,
     next_seq: u64,
 }
 
@@ -242,7 +250,11 @@ impl Default for AirDropState {
             flash_done: None,
             drag_image: None,
             drop_hover: None,
+            shift_batch: None,
             drop_entry: (0.0, 0.0),
+            absorb_seq: 0,
+            absorb_at: None,
+            absorb_until: None,
             next_seq: 1,
         }
     }
@@ -254,6 +266,12 @@ impl AirDropState {
         let mut known: std::collections::HashSet<_> = self.pending_files.iter().cloned().collect();
         self.pending_files.extend(files.into_iter().filter(|p| !p.is_empty() && known.insert(p.clone())));
         !self.pending_files.is_empty()
+    }
+
+    pub fn record_absorb(&mut self, at: Option<(f32, f32)>, hold_until: Option<Instant>) {
+        self.absorb_seq += 1;
+        self.absorb_at = at;
+        self.absorb_until = hold_until;
     }
 
     pub fn next_tx_id(&mut self) -> String {
@@ -778,6 +796,7 @@ pub fn stage_pictures_to_temp(blobs: &[Vec<u8>]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn airdrop_drops_accumulate_in_order_without_choosing_or_sending() {
@@ -787,6 +806,13 @@ mod tests {
         assert!(st.queue_drop(vec!["one.jpg".into(), "two.mp4".into(), "two.mp4".into()]));
         assert_eq!(st.pending_files, ["one.jpg", "two.mp4"]);
         assert!(st.selected_peer.is_none() && st.active.is_none());
+
+        st.shift_batch = Some(1);
+        st.drop_hover = Some(1);
+        st.record_absorb(Some((120.0, 240.0)), Some(Instant::now() + Duration::from_millis(240)));
+        assert_eq!(st.absorb_seq, 1);
+        assert_eq!(st.absorb_at, Some((120.0, 240.0)));
+        assert!(st.absorb_until.is_some());
     }
 
     #[test]

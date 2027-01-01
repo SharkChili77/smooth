@@ -4,6 +4,7 @@ use smooth_core::stash::is_picture;
 use smooth_platform::util::{hwnd, text as name_of};
 use smooth_platform::{apps, clipboard};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -11,7 +12,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::SystemServices::{MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::*;
 
 /// What is being dragged, as far as it matters to us.
@@ -46,6 +47,12 @@ pub struct Hint {
     pub does: Does,
     pub text: String,
 }
+static SHIFT: AtomicBool = AtomicBool::new(false);
+/// Whether Windows OLE reported Shift held on the last drag/drop event.
+pub fn shift() -> bool {
+    SHIFT.load(Relaxed)
+}
+
 thread_local!(static HINT: RefCell<Option<Hint>> = const { RefCell::new(None) });
 /// Shown from the next step of the pointer on.
 pub fn hint(h: Option<Hint>) {
@@ -233,7 +240,8 @@ impl Target {
     }
 }
 impl IDropTarget_Impl for Target_Impl {
-    fn DragEnter(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+    fn DragEnter(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+        SHIFT.store((keys.0 & MK_SHIFT.0) != 0, Relaxed);
         self.load.set(d.as_ref().map_or(Load::Other, load));
         self.data.replace(d.as_ref().cloned());
         self.said.take();
@@ -247,7 +255,8 @@ impl IDropTarget_Impl for Target_Impl {
         self.over(pt);
         Ok(())
     }
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+        SHIFT.store((keys.0 & MK_SHIFT.0) != 0, Relaxed);
         self.say(HINT.with_borrow(|h| h.clone()));
         unsafe {
             *out = self.effect();
@@ -270,7 +279,8 @@ impl IDropTarget_Impl for Target_Impl {
         push(Ev::Drag(self.win, self.load.get(), None));
         Ok(())
     }
-    fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+    fn Drop(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+        SHIFT.store((keys.0 & MK_SHIFT.0) != 0, Relaxed);
         // Consume DragEnter before calling back into the source. A second
         // Drop (or a Drop after DragLeave) cannot commit the same operation.
         let Some(data) = self.data.take() else {

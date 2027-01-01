@@ -3,6 +3,7 @@
 //! On-demand radio + AWDL daemon session with Job-Object isolation and instant vendor handback.
 
 use crate::card::{self, CardInfo};
+use crate::catalog::StopMode;
 use crate::network;
 use crate::recovery::{self, RecoverySnapshot};
 use crate::runtime::RuntimeAssets;
@@ -145,14 +146,18 @@ fn stable_awdl_mac() -> String {
     )
 }
 
-fn probe_awdld_caps(exe: &Path) -> (bool, bool) {
-    static CAPS: OnceLock<(bool, bool)> = OnceLock::new();
+fn probe_awdld_caps(exe: &Path) -> (bool, bool, bool, bool) {
+    static CAPS: OnceLock<(bool, bool, bool, bool)> = OnceLock::new();
     *CAPS.get_or_init(|| {
         let he_probe = probe_awdld_flag(exe, &["-H", "-M", "1500", "-Z"]);
         let mac_probe = probe_awdld_flag(exe, &["-a", "02:00:00:00:00:00", "-Z"]);
+        let s_probe = probe_awdld_flag(exe, &["-s", "1", "-Z"]);
+        let ldpc_probe = probe_awdld_flag(exe, &["-L", "-Z"]);
         (
             !he_probe.contains("option -- H") && !he_probe.contains("option -- M"),
             !mac_probe.contains("option -- a"),
+            !s_probe.contains("option -- s"),
+            !ldpc_probe.contains("option -- L"),
         )
     })
 }
@@ -258,7 +263,7 @@ pub struct RadioSession {
 }
 
 impl RadioSession {
-    /// Takes over RTL8852CE on-demand, starts `nekodrop-radio-rtl.exe` + `awdld.exe`,
+    /// Takes over the matched Wi-Fi adapter on-demand, starts the card's radio backend + `awdld.exe`,
     /// and configures `awdl0` metric. Restores the vendor driver automatically on `release()` or `Drop`.
     pub async fn acquire(assets: &RuntimeAssets) -> Result<Self, String> {
         if !card::is_elevated() {
@@ -268,12 +273,17 @@ impl RadioSession {
             );
         }
         let card = card::find_card(None).ok_or_else(|| {
-            "no supported Realtek PCIe Wi-Fi adapter (RTL8852CE 10EC:C852) found".to_string()
+            "no supported Wi-Fi adapter (Realtek / Intel / MediaTek / Qualcomm / USB) found"
+                .to_string()
         })?;
-
-        if card.device_id != card::RTL8852CE_DEV {
-            return Err("Only RTL8852CE is supported in this build".into());
-        }
+        let radio_exe_path = assets
+            .radio_exe(card.spec.radio_exe)
+            .ok_or_else(|| {
+                format!(
+                    "missing radio backend binary radio/{} for {}",
+                    card.spec.radio_exe, card.family_name
+                )
+            })?;
         let wired_active = network::wired_ethernet_up();
         tokio::task::spawn_blocking(network::ensure_firewall_rule);
         // Probe awdld flags in parallel with driver bind (memoized once per process).
@@ -289,14 +299,16 @@ impl RadioSession {
                     previous_wifi = r.previous_wifi_profile;
                     r.vendor_inf
                 })
-                .or_else(|| card::find_vendor_inf_in_store(&card.hardware_id))
+                .or_else(|| {
+                    card::find_vendor_inf_in_store(&card.hardware_id, card.spec.vendor_patterns)
+                })
                 .ok_or_else(|| {
-                    "card is on register proxy and vendor INF could not be located".to_string()
+                    "card is on proxy driver and vendor INF could not be located".to_string()
                 })?
         } else {
             previous_wifi = network::current_wifi_profile();
             if card.inf_path.is_empty() {
-                card::find_vendor_inf_in_store(&card.hardware_id)
+                card::find_vendor_inf_in_store(&card.hardware_id, card.spec.vendor_patterns)
                     .ok_or_else(|| "cannot locate Windows vendor INF for Wi-Fi card".to_string())?
             } else {
                 card.inf_path.clone()
@@ -319,8 +331,13 @@ impl RadioSession {
             );
             let inst = card.instance_id.clone();
             // Distribution builds never stage a driver from a user-supplied file.
-            let store_inf = card::find_proxy_inf_in_store(&card.hardware_id)
-                .ok_or_else(|| "Missing trusted DriverStore proxy".to_string())?;
+            let store_inf = card::find_proxy_inf_in_store(&card.hardware_id, card.proxy_kind)
+                .ok_or_else(|| {
+                    format!(
+                        "Missing trusted DriverStore proxy for {} ({})",
+                        card.family_name, card.hardware_id
+                    )
+                })?;
             tokio::task::spawn_blocking(move || {
                 log::info!("binding staged proxy INF {store_inf} to {inst}");
                 card::bind_driver_instance(&inst, &store_inf)?;
@@ -332,7 +349,15 @@ impl RadioSession {
         }
 
         let country = network::system_country_code();
-        let channel = network::preferred_awdl_channel(&country);
+        let preferred_channel = network::preferred_awdl_channel(&country);
+        let launch = card.spec.plan_launch(
+            &card.vendor_id,
+            &card.device_id,
+            &card.instance_id,
+            preferred_channel,
+            &country,
+        );
+        let channel = launch.channel;
         let ready = Arc::new(AtomicBool::new(false));
         let ready_notify = Arc::new(Notify::new());
         let radio_err = Arc::new(Mutex::new(Option::<String>::None));
@@ -340,13 +365,14 @@ impl RadioSession {
         let ready_flag = ready.clone();
         let ready_sig = ready_notify.clone();
         let err_slot = radio_err.clone();
-        let radio_args = vec![channel.to_string(), "--width".into(), "80".into()];
         log::info!(
-            "starting {} on channel {} (80 MHz)",
-            assets.radio_rtl.display(),
-            channel
+            "starting {} on channel {} ({} MHz, args={:?})",
+            radio_exe_path.display(),
+            channel,
+            launch.width,
+            launch.args
         );
-        let radio = ManagedChild::spawn(&assets.radio_rtl, &radio_args, move |line| {
+        let radio = ManagedChild::spawn(&radio_exe_path, &launch.args, move |line| {
             log::info!("[radio] {line}");
             let lower = line.to_ascii_lowercase();
             if lower.contains("ready on channel")
@@ -362,8 +388,9 @@ impl RadioSession {
                 }
             }
         })
-        .map_err(|e| format!("failed to launch nekodrop-radio-rtl.exe: {e}"))?;
+        .map_err(|e| format!("failed to launch {}: {e}", launch.radio_exe))?;
 
+        let family_label = card.family_name.clone();
         let mut session = Self {
             card,
             vendor_inf,
@@ -393,15 +420,27 @@ impl RadioSession {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 session.release().await;
-                return Err("timed out waiting for RTL8852CE radio ready".into());
+                return Err(format!("timed out waiting for {family_label} radio ready"));
             }
             let _ = tokio::time::timeout(left.min(Duration::from_millis(25)), ready_notify.notified()).await;
         }
 
-        let (he_ok, mac_ok) = awdld_caps_task.await.unwrap_or((true, true));
+        let (he_ok, mac_ok, single_ok, no_ldpc_ok) = awdld_caps_task
+            .await
+            .unwrap_or((true, true, false, false));
+        let use_he80 = match launch.awdld_he80 {
+            Some(forced) => forced && he_ok,
+            None => he_ok,
+        };
         let mut awdl_args = vec!["-c".into(), channel.to_string()];
-        if he_ok {
+        if use_he80 {
             awdl_args.extend(["-H".into(), "-M".into(), "1500".into()]);
+        }
+        if launch.awdl_single_stream && single_ok {
+            awdl_args.extend(["-s".into(), "1".into()]);
+        }
+        if launch.awdl_no_ldpc && no_ldpc_ok {
+            awdl_args.push("-L".into());
         }
         if mac_ok {
             awdl_args.extend(["-a".into(), stable_awdl_mac()]);
@@ -474,8 +513,8 @@ impl RadioSession {
             awdl.stop(false, Duration::from_secs(2)).await;
         }
         if let Some(radio) = self.radio.take() {
-            // devourer / nekodrop-radio-rtl exits once awdld closes its pipe.
-            radio.stop(false, Duration::from_secs(3)).await;
+            let graceful = self.card.spec.stop_mode == StopMode::Quit;
+            radio.stop(graceful, Duration::from_secs(3)).await;
         }
         let inst = self.card.instance_id.clone();
         let inf = self.vendor_inf.clone();
@@ -545,7 +584,7 @@ pub fn handback_sync(
     }
 }
 
-/// Restores the vendor driver if a previous session left the card on `winawdl_regproxy`.
+/// Restores the vendor driver if a previous session left the card on a proxy driver.
 pub fn recover_if_needed() -> Result<bool, String> {
     let Some(c) = card::find_card(None) else {
         return Ok(false);
@@ -556,7 +595,7 @@ pub fn recover_if_needed() -> Result<bool, String> {
     }
     if !card::is_elevated() {
         return Err(
-            "Wi-Fi adapter is still bound to register proxy; run as Administrator to restore"
+            "Wi-Fi adapter is still bound to proxy driver; run as Administrator to restore"
                 .into(),
         );
     }
@@ -564,7 +603,7 @@ pub fn recover_if_needed() -> Result<bool, String> {
     let vendor_inf = snap
         .as_ref()
         .map(|s| s.vendor_inf.clone())
-        .or_else(|| card::find_vendor_inf_in_store(&c.hardware_id))
+        .or_else(|| card::find_vendor_inf_in_store(&c.hardware_id, c.spec.vendor_patterns))
         .ok_or_else(|| "cannot locate Windows vendor INF to restore Wi-Fi card".to_string())?;
     let prev_wifi = snap.and_then(|s| s.previous_wifi_profile);
     handback_sync(

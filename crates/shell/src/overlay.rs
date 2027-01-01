@@ -247,6 +247,8 @@ pub struct Overlay {
     pub bar: Vec<(Island, Surface)>,
     /// Unexpanded bounds in monitor-local DIPs, never the animated shape.
     airdrop_rest: Option<Rect>,
+    /// Last absorption pulse rendered on the AirDrop glass orb.
+    airdrop_absorb_seq: u64,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
@@ -348,6 +350,7 @@ impl Overlay {
             strip_tries: 0,
             bar: vec![],
             airdrop_rest: None,
+            airdrop_absorb_seq: 0,
             carriers: vec![],
             pop: None,
             sheet: None,
@@ -823,6 +826,13 @@ impl Overlay {
                     let mut update = || -> Result<()> {
                         // It is raised in any case: when painting is tried again, it counts as open already.
                         let painted = s.update(&cx, &what, *r, dirty, spring);
+                        if orb_visible && st.airdrop.absorb_seq != self.airdrop_absorb_seq {
+                            self.airdrop_absorb_seq = st.airdrop.absorb_seq;
+                            let local = st.airdrop.absorb_at.map(|(x, y)| (x - s.rect.x, y - s.rect.y));
+                            s.absorb(&cx, local)?;
+                        } else if !orb_visible && self.airdrop_absorb_seq != st.airdrop.absorb_seq {
+                            self.airdrop_absorb_seq = st.airdrop.absorb_seq;
+                        }
                         if study_pop {
                             s.glass.pop_bounce(motion.bounce())?;
                         }

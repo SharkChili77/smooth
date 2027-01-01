@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Smooth AirDrop, 2027-01-01. See NOTICE.md for provenance.
-//! Windows PnP Wi-Fi card discovery and driver binding focused on Realtek RTL8852CE (`10EC:C852`).
+//! Windows PnP Wi-Fi card discovery and driver binding across supported PCIe and USB adapters.
 
+use crate::catalog::{match_adapter, AdapterSpec, ProxyKind, RadioBus};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -21,6 +22,9 @@ pub const RTL8852CE_DEV: &str = "C852";
 pub const PROXY_SERVICE: &str = "WUDFRd";
 pub const PROXY_PROVIDER: &str = "winairdrop project";
 pub const PROXY_INF_STEM: &str = "winawdl_regproxy";
+pub const WINUSB_PROXY_SERVICE: &str = "WinUSB";
+pub const WINUSB_PROXY_PROVIDER: &str = "nekodrop project";
+pub const WINUSB_PROXY_INF_STEM: &str = "nekodrop_winusb";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DIIDFLAG_NOFINISHINSTALLUI: u32 = 0x2;
@@ -44,6 +48,9 @@ pub struct CardInfo {
     pub vendor_id: String,
     pub device_id: String,
     pub family_name: String,
+    pub bus: RadioBus,
+    pub proxy_kind: ProxyKind,
+    pub spec: AdapterSpec,
     pub service: String,
     pub inf_path: String,
     pub provider: String,
@@ -53,8 +60,18 @@ pub struct CardInfo {
 
 impl CardInfo {
     pub fn bound_to_proxy(&self) -> bool {
-        self.service.eq_ignore_ascii_case(PROXY_SERVICE)
-            || self.provider.eq_ignore_ascii_case(PROXY_PROVIDER)
+        match self.proxy_kind {
+            ProxyKind::RegProxy => {
+                self.service.eq_ignore_ascii_case(PROXY_SERVICE)
+                    || self.provider.eq_ignore_ascii_case(PROXY_PROVIDER)
+            }
+            ProxyKind::WinUsb => {
+                self.service.eq_ignore_ascii_case(WINUSB_PROXY_SERVICE)
+                    || self.provider.eq_ignore_ascii_case(WINUSB_PROXY_PROVIDER)
+                    || self.provider.eq_ignore_ascii_case(PROXY_PROVIDER)
+                    || self.provider.to_ascii_lowercase().contains("nekodrop")
+            }
+        }
     }
 
     pub fn vendor_driver_ready(&self, expected_inf: &str) -> bool {
@@ -113,16 +130,38 @@ pub fn is_elevated() -> bool {
     check != 0 && is_member != 0
 }
 
-fn parse_pci_id(instance_id: &str) -> Option<(String, String)> {
+fn parse_device_ids(bus: RadioBus, instance_id: &str) -> Option<(String, String, String)> {
     let upper = instance_id.to_ascii_uppercase();
-    if !upper.starts_with("PCI\\") {
-        return None;
+    match bus {
+        RadioBus::Pci => {
+            if !upper.starts_with("PCI\\") {
+                return None;
+            }
+            let ven_pos = upper.find("VEN_")?;
+            let dev_pos = upper.find("DEV_")?;
+            let ven = upper.get(ven_pos + 4..ven_pos + 8)?;
+            let dev = upper.get(dev_pos + 4..dev_pos + 8)?;
+            Some((
+                ven.to_string(),
+                dev.to_string(),
+                format!(r"PCI\VEN_{ven}&DEV_{dev}"),
+            ))
+        }
+        RadioBus::Usb => {
+            if !upper.starts_with("USB\\") {
+                return None;
+            }
+            let vid_pos = upper.find("VID_")?;
+            let pid_pos = upper.find("PID_")?;
+            let vid = upper.get(vid_pos + 4..vid_pos + 8)?;
+            let pid = upper.get(pid_pos + 4..pid_pos + 8)?;
+            Some((
+                vid.to_string(),
+                pid.to_string(),
+                format!(r"USB\VID_{vid}&PID_{pid}"),
+            ))
+        }
     }
-    let ven_pos = upper.find("VEN_")?;
-    let dev_pos = upper.find("DEV_")?;
-    let ven = upper.get(ven_pos + 4..ven_pos + 8)?;
-    let dev = upper.get(dev_pos + 4..dev_pos + 8)?;
-    Some((ven.to_string(), dev.to_string()))
 }
 
 fn dev_instance_id(set: HDEVINFO, data: &mut SP_DEVINFO_DATA) -> String {
@@ -249,22 +288,28 @@ fn driver_info(instance_id: &str) -> (String, String) {
     (inf, provider)
 }
 
-fn rtl8852_family(ven: &str, dev: &str) -> Option<&'static str> {
-    if ven != RTL8852CE_VEN {
-        return None;
+fn card_priority(card: &CardInfo) -> u8 {
+    if card.bound_to_proxy() {
+        return 0;
     }
-    match dev {
-        "C852" => Some("RTL8852CE"),
-        "B852" | "B85B" => Some("RTL8852BE"),
-        "C822" => Some("RTL8822CE"),
-        "C821" => Some("RTL8821CE"),
-        _ => None,
+    if card.vendor_id == RTL8852CE_VEN && card.device_id == RTL8852CE_DEV {
+        return 1;
     }
+    if card.spec.concurrent_wifi {
+        return 2;
+    }
+    if card.bus == RadioBus::Pci {
+        return 3;
+    }
+    4
 }
 
-/// Finds the target Realtek PCIe Wi-Fi card (prioritizing RTL8852CE `10EC:C852`).
-pub fn find_card(instance_id: Option<&str>) -> Option<CardInfo> {
-    let bus_w = to_wide("PCI");
+fn find_cards_on_bus(bus: RadioBus, instance_id: Option<&str>, out: &mut Vec<CardInfo>) {
+    let enumerator = match bus {
+        RadioBus::Pci => "PCI",
+        RadioBus::Usb => "USB",
+    };
+    let bus_w = to_wide(enumerator);
     let set = unsafe {
         SetupDiGetClassDevsW(
             std::ptr::null(),
@@ -274,7 +319,7 @@ pub fn find_card(instance_id: Option<&str>) -> Option<CardInfo> {
         )
     };
     if set == 0 || set == INVALID_HANDLE_VALUE as isize {
-        return None;
+        return;
     }
     struct SetGuard(HDEVINFO);
     impl Drop for SetGuard {
@@ -287,7 +332,6 @@ pub fn find_card(instance_id: Option<&str>) -> Option<CardInfo> {
     let _guard = SetGuard(set);
 
     let mut idx = 0u32;
-    let mut fallback: Option<CardInfo> = None;
     loop {
         let mut data = SP_DEVINFO_DATA {
             cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
@@ -306,51 +350,66 @@ pub fn find_card(instance_id: Option<&str>) -> Option<CardInfo> {
                 continue;
             }
         }
-        let Some((ven, dev)) = parse_pci_id(&id) else {
+        let Some((ven, dev, hardware_id)) = parse_device_ids(bus, &id) else {
             continue;
         };
-        let Some(family) = rtl8852_family(&ven, &dev) else {
+        let Some(spec) = match_adapter(bus, &ven, &dev, &id) else {
             continue;
         };
+        // Composite USB devices expose per-interface MI_XX devnodes; skip child interfaces
+        // unless explicitly matched by instance ID or parent composite node is present.
+        if bus == RadioBus::Usb && id.to_ascii_uppercase().contains("&MI_") && instance_id.is_none()
+        {
+            continue;
+        }
         let service = registry_property(set, &mut data, SPDRP_SERVICE);
         let (inf_path, provider) = driver_info(&id);
         let mut status = 0u32;
         let mut problem = 0u32;
         let has_status =
             unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, data.DevInst, 0) } == 0;
-        let info = CardInfo {
+        out.push(CardInfo {
             instance_id: id,
-            hardware_id: format!(r"PCI\VEN_{ven}&DEV_{dev}"),
-            vendor_id: ven.clone(),
-            device_id: dev.clone(),
-            family_name: family.to_string(),
+            hardware_id,
+            vendor_id: ven,
+            device_id: dev,
+            family_name: spec.family.to_string(),
+            bus,
+            proxy_kind: spec.proxy,
+            spec,
             service,
             inf_path,
             provider,
             problem,
             started: has_status && (status & DN_STARTED) != 0,
-        };
-        if dev == RTL8852CE_DEV {
-            return Some(info);
-        }
-        if fallback.is_none() {
-            fallback = Some(info);
-        }
+        });
     }
-    fallback
 }
 
-/// Scans `%SystemRoot%\INF\oem*.inf` for the Realtek vendor driver INF matching `PCI\VEN_10EC&DEV_xxxx`.
-pub fn find_vendor_inf_in_store(hardware_id: &str) -> Option<String> {
-    find_oem_inf_in_store(hardware_id, false)
+/// Finds the best supported Wi-Fi adapter across PCIe and USB buses.
+pub fn find_card(instance_id: Option<&str>) -> Option<CardInfo> {
+    let mut cards = Vec::new();
+    find_cards_on_bus(RadioBus::Pci, instance_id, &mut cards);
+    find_cards_on_bus(RadioBus::Usb, instance_id, &mut cards);
+    cards.into_iter().min_by_key(card_priority)
 }
 
-/// Scans `%SystemRoot%\INF\oem*.inf` for an already-staged, trusted `winawdl_regproxy` INF.
-pub fn find_proxy_inf_in_store(hardware_id: &str) -> Option<String> {
-    find_oem_inf_in_store(hardware_id, true)
+/// Scans `%SystemRoot%\INF\oem*.inf` for the vendor driver INF matching `hardware_id`.
+pub fn find_vendor_inf_in_store(hardware_id: &str, vendor_patterns: &[&str]) -> Option<String> {
+    find_oem_inf_in_store(hardware_id, false, ProxyKind::RegProxy, vendor_patterns)
 }
 
-fn find_oem_inf_in_store(hardware_id: &str, want_proxy: bool) -> Option<String> {
+/// Scans `%SystemRoot%\INF\oem*.inf` for an already-staged, trusted proxy INF (`winawdl_regproxy` or `nekodrop_winusb`).
+pub fn find_proxy_inf_in_store(hardware_id: &str, proxy_kind: ProxyKind) -> Option<String> {
+    find_oem_inf_in_store(hardware_id, true, proxy_kind, &[])
+}
+
+fn find_oem_inf_in_store(
+    hardware_id: &str,
+    want_proxy: bool,
+    proxy_kind: ProxyKind,
+    vendor_patterns: &[&str],
+) -> Option<String> {
     let inf_dir = Path::new(&windows_dir()).join("INF");
     let entries = std::fs::read_dir(&inf_dir).ok()?;
     let hw_lower = hardware_id.to_ascii_lowercase();
@@ -371,13 +430,25 @@ fn find_oem_inf_in_store(hardware_id: &str, want_proxy: bool) -> Option<String> 
         let text = String::from_utf8_lossy(&raw)
             .replace('\0', "")
             .to_ascii_lowercase();
-        let is_proxy = text.contains(PROXY_INF_STEM) || text.contains(PROXY_PROVIDER);
+        let is_reg_proxy = text.contains(PROXY_INF_STEM) || text.contains(PROXY_PROVIDER);
+        let is_usb_proxy = text.contains(WINUSB_PROXY_INF_STEM)
+            || text.contains(WINUSB_PROXY_PROVIDER)
+            || (text.contains("winusb") && text.contains("nekodrop"));
+        let is_any_proxy = is_reg_proxy || is_usb_proxy;
         if want_proxy {
-            if !is_proxy || !text.contains(&hw_lower) {
+            let matches_kind = match proxy_kind {
+                ProxyKind::RegProxy => is_reg_proxy,
+                ProxyKind::WinUsb => is_usb_proxy,
+            };
+            if !matches_kind || !text.contains(&hw_lower) {
                 continue;
             }
-        } else if is_proxy || !text.contains(&hw_lower) || !text.contains("realtek") {
-            continue;
+        } else {
+            let vendor_ok = vendor_patterns.is_empty()
+                || vendor_patterns.iter().any(|p| text.contains(p));
+            if is_any_proxy || !text.contains(&hw_lower) || !vendor_ok {
+                continue;
+            }
         }
         let mtime = entry
             .metadata()
@@ -597,16 +668,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_rtl8852ce_and_detects_proxy() {
-        assert_eq!(parse_pci_id(r"PCI\VEN_10EC&DEV_C852&SUBSYS_585217AA&REV_01\00E04CFFFEC8520100"), Some(("10EC".into(), "C852".into())));
-        assert_eq!(rtl8852_family("10EC", "C852"), Some("RTL8852CE"));
+    fn matches_adapters_and_detects_proxies() {
+        let rtl_id = r"PCI\VEN_10EC&DEV_C852&SUBSYS_585217AA&REV_01\00E04CFFFEC8520100";
+        assert_eq!(
+            parse_device_ids(RadioBus::Pci, rtl_id),
+            Some(("10EC".into(), "C852".into(), r"PCI\VEN_10EC&DEV_C852".into()))
+        );
+        let spec = match_adapter(RadioBus::Pci, "10EC", "C852", rtl_id).unwrap();
+        assert_eq!(spec.family, "Realtek RTL8852CE");
 
         let vendor_card = CardInfo {
             instance_id: r"PCI\VEN_10EC&DEV_C852".into(),
             hardware_id: r"PCI\VEN_10EC&DEV_C852".into(),
             vendor_id: "10EC".into(),
             device_id: "C852".into(),
-            family_name: "RTL8852CE".into(),
+            family_name: spec.family.into(),
+            bus: RadioBus::Pci,
+            proxy_kind: ProxyKind::RegProxy,
+            spec,
             service: "rtwlane602".into(),
             inf_path: r"C:\Windows\INF\oem12.inf".into(),
             provider: "Realtek Semiconductor Corp.".into(),
@@ -623,5 +702,29 @@ mod tests {
         };
         assert!(proxy_card.bound_to_proxy());
         assert!(!proxy_card.vendor_driver_ready(""));
+
+        let usb_id = r"USB\VID_0BDA&PID_C811\00E04C000001";
+        assert_eq!(
+            parse_device_ids(RadioBus::Usb, usb_id),
+            Some(("0BDA".into(), "C811".into(), r"USB\VID_0BDA&PID_C811".into()))
+        );
+        let usb_spec = match_adapter(RadioBus::Usb, "0BDA", "C811", usb_id).unwrap();
+        let usb_proxy = CardInfo {
+            instance_id: usb_id.into(),
+            hardware_id: r"USB\VID_0BDA&PID_C811".into(),
+            vendor_id: "0BDA".into(),
+            device_id: "C811".into(),
+            family_name: usb_spec.family.into(),
+            bus: RadioBus::Usb,
+            proxy_kind: ProxyKind::WinUsb,
+            spec: usb_spec,
+            service: WINUSB_PROXY_SERVICE.into(),
+            inf_path: r"C:\Windows\INF\oem33.inf".into(),
+            provider: WINUSB_PROXY_PROVIDER.into(),
+            problem: 0,
+            started: true,
+        };
+        assert!(usb_proxy.bound_to_proxy());
+        assert!(!usb_proxy.vendor_driver_ready(""));
     }
 }
