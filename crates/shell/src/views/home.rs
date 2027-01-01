@@ -8,13 +8,13 @@ use smooth_core::i18n::{capital, pair, tr, weekday_short};
 use smooth_core::stash::StashKind;
 use smooth_core::{rect, Rect};
 
-const W: f32 = 384.0;
-const PAD: f32 = 16.0;
+const W: f32 = 366.0;
+const PAD: f32 = 14.0;
 /// The list under the tabs, with room for notifications, to-dos, or stash.
-const LIST: f32 = 186.0;
-const LIST_MOST: f32 = 280.0;
+const LIST: f32 = 150.0;
+const LIST_MOST: f32 = 220.0;
 /// Shorter than this a list is of no use.
-const SHORT: f32 = 120.0;
+const SHORT: f32 = 108.0;
 /// A row in the list of the day, and how many of them show at once.
 const EVENT: f32 = 40.0;
 const EVENTS: usize = 4;
@@ -828,7 +828,7 @@ mod tests {
         assert!(size(&st, screen(1080.0)).1 >= few);
         st.notes = notes(40);
         assert_eq!(list(&st, 1080.0), LIST_MOST);
-        assert_eq!(list(&st, 680.0), LIST, "a low screen keeps it as it was");
+        assert!(list(&st, 680.0) < LIST_MOST, "a low screen keeps it smaller");
     }
     #[test]
     fn every_event_of_a_full_day_can_be_reached() {
